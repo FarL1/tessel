@@ -21,8 +21,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
-    GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -35,13 +35,14 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, RegisterClassW, SetTimer,
-    WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, RegisterClassW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, SetTimer, WINDOW_EX_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::WriteContent;
 use crate::image_conv::{dib_to_png, png_dimensions, png_to_dib};
+use crate::{CaptureOutcome, Captured, Trigger, WriteContent};
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -50,6 +51,10 @@ const CF_DIBV5: u32 = 17;
 
 const DEBOUNCE_MS: u32 = 40;
 const DEBOUNCE_TIMER: usize = 1;
+/// 立即读取一次剪贴板（[`capture_now`]），返回值是 [`CaptureOutcome`] 的编号
+const WM_CAPTURE_NOW: u32 = WM_APP + 1;
+/// 等监听线程读完剪贴板的最长时间（大图片、源程序延迟渲染可能要一会儿）
+const CAPTURE_TIMEOUT_MS: u32 = 5_000;
 /// 超过这个大小的图片不记录
 const MAX_IMAGE_BYTES: usize = 40 * 1024 * 1024;
 /// 单个富格式（HTML / RTF）超过这个大小就只保留纯文本
@@ -81,7 +86,7 @@ impl Formats {
     }
 }
 
-type Callback = Box<dyn Fn(NewClip)>;
+type Callback = Box<dyn Fn(NewClip, Captured)>;
 
 struct WatcherState {
     formats: Formats,
@@ -102,8 +107,8 @@ thread_local! {
 pub fn spawn_watcher(
     paused: Arc<AtomicBool>,
     is_ignored: impl Fn(&str) -> bool + Send + 'static,
-    on_capture: impl Fn(NewClip) + Send + 'static,
-) -> std::io::Result<()> {
+    on_capture: impl Fn(NewClip, Captured) + Send + 'static,
+) -> std::io::Result<isize> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("tessel-clipboard-watcher".into())
@@ -119,8 +124,14 @@ pub fn spawn_watcher(
                 })
             });
             match create_listener_window() {
-                Ok(_) => {
-                    let _ = ready_tx.send(Ok(()));
+                Ok(hwnd) => {
+                    let _ = ready_tx.send(Ok(hwnd.0 as isize));
+                    // 启动之前就在剪贴板里的内容：监听只能收到之后的变化，这里先读一次
+                    STATE.with(|s| {
+                        if let Some(state) = s.borrow_mut().as_mut() {
+                            capture(hwnd, state, Trigger::Startup);
+                        }
+                    });
                     unsafe {
                         let mut msg = MSG::default();
                         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -188,10 +199,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = unsafe { KillTimer(Some(hwnd), DEBOUNCE_TIMER) };
             STATE.with(|s| {
                 if let Some(state) = s.borrow_mut().as_mut() {
-                    on_clipboard_changed(hwnd, state);
+                    capture(hwnd, state, Trigger::Copied);
                 }
             });
             LRESULT(0)
+        }
+        WM_CAPTURE_NOW => {
+            // 读取剪贴板时源程序延迟渲染，这个线程在等待期间也会处理发来的消息：
+            // 那时 STATE 正被借用，直接回答"忙"
+            let outcome = STATE.with(|s| match s.try_borrow_mut() {
+                Ok(mut state) => state.as_mut().map_or(CaptureOutcome::Busy, |state| {
+                    capture(hwnd, state, Trigger::Manual)
+                }),
+                Err(_) => CaptureOutcome::Busy,
+            });
+            LRESULT(outcome_code(outcome))
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -373,33 +395,82 @@ fn app_display_name(exe: &str) -> Option<String> {
     })
 }
 
-fn on_clipboard_changed(hwnd: HWND, state: &mut WatcherState) {
+const OUTCOMES: [CaptureOutcome; 7] = [
+    CaptureOutcome::Recorded,
+    CaptureOutcome::Empty,
+    CaptureOutcome::Private,
+    CaptureOutcome::Ignored,
+    CaptureOutcome::Paused,
+    CaptureOutcome::Unsupported,
+    CaptureOutcome::Busy,
+];
+
+/// 结果编号从 1 开始：0 留给"没有回答"（超时）
+fn outcome_code(outcome: CaptureOutcome) -> isize {
+    OUTCOMES
+        .iter()
+        .position(|o| *o == outcome)
+        .map_or(0, |i| i as isize + 1)
+}
+
+/// 让监听线程立即读取一次剪贴板，等它读完
+pub fn capture_now(listener: isize) -> CaptureOutcome {
+    let mut result = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            HWND(listener as *mut _),
+            WM_CAPTURE_NOW,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            CAPTURE_TIMEOUT_MS,
+            Some(&mut result),
+        )
+    };
+    if ok.0 == 0 {
+        return CaptureOutcome::Busy;
+    }
+    result
+        .checked_sub(1)
+        .and_then(|i| OUTCOMES.get(i).copied())
+        .unwrap_or(CaptureOutcome::Busy)
+}
+
+fn capture(hwnd: HWND, state: &mut WatcherState, trigger: Trigger) -> CaptureOutcome {
     // 先取出，保证任何提前返回都不会让它残留到下一轮
     let first_owner = state.pending_owner.take();
-    if state.paused.load(Ordering::Relaxed) {
-        return;
+    // 读取内容之前的序号：读的过程中剪贴板又变了的话，序号就对不上当前的，不会被当成同一份内容
+    let sequence = sequence_number();
+    // 用户手动要求读取时不受"暂停记录"影响
+    if trigger != Trigger::Manual && state.paused.load(Ordering::Relaxed) {
+        return CaptureOutcome::Paused;
     }
     let f = &state.formats;
     // 隐私标记：只需要 IsClipboardFormatAvailable，不用打开剪贴板，命中后连内容都不读
     let flagged = |fmt: u32| unsafe { IsClipboardFormatAvailable(fmt) }.is_ok();
     if flagged(f.exclude_monitor) || flagged(f.viewer_ignore) {
-        return;
+        return CaptureOutcome::Private;
     }
 
-    // 来源应用：剪贴板所有者窗口 → 进程；拿不到时退回前台窗口
-    // 来源应用：优先用第一次通知时记下的所有者，其次是现在的所有者，最后退回前台窗口
+    // 来源应用：优先用第一次通知时记下的所有者，其次是现在的所有者，最后退回前台窗口。
+    // 启动时、手动读取时内容不是前台程序刚复制的，不能退回前台窗口
     let owner = first_owner
         .or_else(|| unsafe { GetClipboardOwner() }.ok().and_then(owner_process))
-        .or_else(|| owner_process(unsafe { GetForegroundWindow() }));
+        .or_else(|| {
+            (trigger == Trigger::Copied)
+                .then(|| owner_process(unsafe { GetForegroundWindow() }))
+                .flatten()
+        });
     if owner
         .as_ref()
         .is_some_and(|(_, exe)| (state.is_ignored)(exe))
     {
-        return;
+        return CaptureOutcome::Ignored;
     }
     let from_self = owner
         .as_ref()
         .is_some_and(|(pid, _)| *pid == unsafe { GetCurrentProcessId() });
+    let app = owner.as_ref().map(|(_, exe)| exe.clone());
     let source = owner.and_then(|(_, exe)| {
         state
             .app_names
@@ -411,7 +482,7 @@ fn on_clipboard_changed(hwnd: HWND, state: &mut WatcherState) {
     let mut rich = RichFormats::default();
     let payload = {
         let Some(_guard) = OpenedClipboard::open(Some(hwnd)) else {
-            return;
+            return CaptureOutcome::Busy;
         };
         let mut available = Vec::new();
         let mut id = 0;
@@ -422,6 +493,9 @@ fn on_clipboard_changed(hwnd: HWND, state: &mut WatcherState) {
             }
             available.push(id);
         }
+        if available.is_empty() {
+            return CaptureOutcome::Empty;
+        }
         // CanIncludeInClipboardHistory = 0：调用方明确要求不进入历史
         if available.contains(&f.can_include_history)
             && read_global(f.can_include_history).and_then(|b| {
@@ -429,7 +503,7 @@ fn on_clipboard_changed(hwnd: HWND, state: &mut WatcherState) {
                     .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
             }) == Some(0)
         {
-            return;
+            return CaptureOutcome::Private;
         }
 
         // 优先级：文件 > 文本 > 图片（Office 复制表格会同时带位图，应当作文本）
@@ -459,16 +533,29 @@ fn on_clipboard_changed(hwnd: HWND, state: &mut WatcherState) {
         } else if let Some(image) = read_image(f, &available) {
             image
         } else {
-            return;
+            return CaptureOutcome::Unsupported;
         }
     };
 
-    (state.callback)(NewClip {
-        payload,
-        source,
-        from_self,
-        rich,
-    });
+    (state.callback)(
+        NewClip {
+            payload,
+            source,
+            from_self,
+            rich,
+        },
+        Captured {
+            trigger,
+            sequence,
+            app,
+        },
+    );
+    CaptureOutcome::Recorded
+}
+
+/// 剪贴板的序号：每次内容变化加一
+pub fn sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 // ───────────────────────────── 写入 ─────────────────────────────

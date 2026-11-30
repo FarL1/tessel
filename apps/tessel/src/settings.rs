@@ -17,7 +17,7 @@ use gpui_kit::*;
 use tessel_core::backup::ExportScope;
 use tessel_core::i18n::tr;
 use tessel_core::trf;
-use tessel_core::{Config, LanguagePref, ThemePref};
+use tessel_core::{Config, LanguagePref, ThemePref, ToastPosition};
 
 use crate::design::{self, Palette};
 use crate::{AppCommand, log_line};
@@ -392,7 +392,11 @@ impl SettingsView {
                         this.info = Some(text.into());
                         this.refresh_storage(cx);
                         // 弹窗下次显示时会重新查询；正在显示的话立刻刷新
-                        let _ = this.tx.try_send(AppCommand::ClipboardChanged { notify: false });
+                        let _ = this.tx.try_send(AppCommand::ClipboardChanged {
+                notify: false,
+                copied: None,
+                reflowed: None,
+            });
                     }
                     Err(err) => {
                         this.info = None;
@@ -850,6 +854,10 @@ impl Render for SettingsView {
             .iter()
             .map(|l| (*l, l.label().to_string()))
             .collect();
+        let toast_options: Vec<(ToastPosition, String)> = ToastPosition::ALL
+            .iter()
+            .map(|t| (*t, t.label().to_string()))
+            .collect();
         let theme_options: Vec<(ThemePref, String)> = ThemePref::ALL
             .iter()
             .map(|t| (*t, t.label().to_string()))
@@ -861,6 +869,7 @@ impl Render for SettingsView {
         }
         let auto_paste = self.config.auto_paste;
         let copy_toast = self.config.copy_toast;
+        let fix_line_breaks = self.config.fix_line_breaks;
         let autostart = self.autostart;
 
         let general = card(tr("通用", "General"), &p).child(
@@ -874,7 +883,7 @@ impl Render for SettingsView {
                 ))
                 .child(row(
                     tr("粘贴队列热键", "Paste-queue hotkey"),
-                    tr("在弹窗里按 Ctrl+Q 把记录排进队列，之后在任何程序里每按一次这个热键，就按顺序粘贴下一条。", "Press Ctrl+Q in the popup to queue items; then each press of this hotkey, in any program, pastes the next one."),
+                    tr("在弹窗里按 Ctrl+Q 把记录排进队列，或者开启队列模式（Ctrl+Shift+Q、托盘菜单）让之后复制的内容自动排队；然后在任何程序里每按一次这个热键，就按顺序粘贴下一条。", "Press Ctrl+Q in the popup to queue items, or turn on queue mode (Ctrl+Shift+Q or the tray menu) so everything you copy is queued; then each press of this hotkey, in any program, pastes the next one."),
                     self.render_hotkey(HotkeyTarget::Queue, &p, cx),
                     false,
                     &p,
@@ -893,12 +902,38 @@ impl Render for SettingsView {
                 ))
                 .child(row(
                     tr("复制时显示提示", "Show a hint when copying"),
-                    tr("每次复制成功，在屏幕底部显示一下复制了什么。", "After each copy, briefly show what was copied at the bottom of the screen."),
+                    tr("每次复制成功，在屏幕上显示一下复制了什么。", "After each copy, briefly show what was copied."),
                     Switch::new("copy-toast")
                         .checked(copy_toast)
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             let v = *checked;
                             this.change(cx, |c| c.copy_toast = v)
+                        })),
+                    false,
+                    &p,
+                ))
+                .child(row(
+                    tr("提示的位置", "Hint position"),
+                    tr("复制提示、粘贴队列进度等显示在屏幕的哪里。选好后会在新位置显示一下。", "Where copy hints and paste-queue progress appear. A sample shows up after you pick one."),
+                    segmented(
+                        "toast-position",
+                        &toast_options,
+                        self.config.toast_position,
+                        &p,
+                        cx,
+                        |c, v| c.toast_position = v,
+                    ),
+                    false,
+                    &p,
+                ))
+                .child(row(
+                    tr("自动修复断行", "Fix line breaks automatically"),
+                    tr("从 PDF、知网 CAJ 阅读器或终端（Claude Code 等 AI 编程助手）复制文字时，去掉折行留下的换行和缩进，段落和列表保留。复制提示上可以一键还原。", "When you copy from a PDF reader or a terminal (Claude Code and other AI coding agents), remove the line breaks and indentation left by wrapping, keeping paragraphs and lists. Undo from the copy hint."),
+                    Switch::new("fix-line-breaks")
+                        .checked(fix_line_breaks)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.change(cx, |c| c.fix_line_breaks = v)
                         })),
                     false,
                     &p,

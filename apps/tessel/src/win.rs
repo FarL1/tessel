@@ -689,8 +689,8 @@ pub fn show_no_activate(raw: isize) {
     }
 }
 
-/// 放到当前前台窗口所在显示器的底部中间（任务栏上方）
-pub fn place_bottom_center(raw: isize) {
+/// 提示窗口放到当前前台窗口所在显示器的指定位置（工作区内，不挡任务栏）
+pub fn place_toast(raw: isize, position: tessel_core::ToastPosition) {
     use windows::Win32::Graphics::Gdi::MonitorFromWindow;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     unsafe {
@@ -716,8 +716,20 @@ pub fn place_bottom_center(raw: isize) {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let scale = GetDpiForWindow(hwnd(raw)).max(96) as f32 / 96.0;
         let work = info.rcWork;
-        let x = work.left + (work.right - work.left - w) / 2;
-        let y = work.bottom - h - (40.0 * scale) as i32;
+        let px = |v: f32| (v * scale) as i32;
+        // 窗口比胶囊大一圈（留阴影）：上下各约 22px，靠右时胶囊离窗口右边 14px
+        let x = if position.is_right() {
+            work.right - w - px(10.0)
+        } else {
+            work.left + (work.right - work.left - w) / 2
+        };
+        let y = match position {
+            tessel_core::ToastPosition::Bottom => work.bottom - h - px(40.0),
+            tessel_core::ToastPosition::BottomRight => work.bottom - h - px(2.0),
+            tessel_core::ToastPosition::TopRight | tessel_core::ToastPosition::Top => {
+                work.top + px(2.0)
+            }
+        };
         let _ = SetWindowPos(
             hwnd(raw),
             Some(HWND_TOPMOST),
@@ -766,6 +778,8 @@ pub struct InstanceSignals {
     pub settings: InstanceSignal,
     /// "粘贴队列的下一条"（`tessel-cli paste-next`）
     pub paste_next: InstanceSignal,
+    /// "读取当前剪贴板"（`tessel-cli capture`）
+    pub capture: InstanceSignal,
 }
 
 /// 单实例：第一个实例返回 `Some`，用来接收之后的"请显示"请求；
@@ -785,6 +799,7 @@ pub fn acquire_single_instance(want_settings: bool) -> Option<InstanceSignals> {
     let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let settings = event(Request::Settings)?;
     let paste_next = event(Request::PasteNext)?;
+    let capture = event(Request::Capture)?;
     if already_running {
         unsafe {
             // 我们是用户刚启动的进程，拥有前台权限；把它让给已经在运行的那个实例
@@ -797,6 +812,7 @@ pub fn acquire_single_instance(want_settings: bool) -> Option<InstanceSignals> {
         show: InstanceSignal(show.0 as isize),
         settings: InstanceSignal(settings.0 as isize),
         paste_next: InstanceSignal(paste_next.0 as isize),
+        capture: InstanceSignal(capture.0 as isize),
     })
 }
 

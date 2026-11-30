@@ -6,6 +6,7 @@
 use crate::classify::parse_hex_rgba;
 use crate::i18n::tr;
 use crate::model::{Clip, Kind};
+use crate::reflow;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Transform {
@@ -17,13 +18,14 @@ pub enum Transform {
     ColorRgb,
     ColorHsl,
     TidyWhitespace,
+    FixLineBreaks,
     JoinLines,
     Uppercase,
     Lowercase,
 }
 
 impl Transform {
-    pub const ALL: [Transform; 11] = [
+    pub const ALL: [Transform; 12] = [
         Transform::FormatJson,
         Transform::MinifyJson,
         Transform::StripTracking,
@@ -32,6 +34,7 @@ impl Transform {
         Transform::ColorRgb,
         Transform::ColorHsl,
         Transform::TidyWhitespace,
+        Transform::FixLineBreaks,
         Transform::JoinLines,
         Transform::Uppercase,
         Transform::Lowercase,
@@ -47,6 +50,7 @@ impl Transform {
             Transform::ColorRgb => tr("转为 RGB", "Convert to RGB"),
             Transform::ColorHsl => tr("转为 HSL", "Convert to HSL"),
             Transform::TidyWhitespace => tr("清理空白", "Tidy whitespace"),
+            Transform::FixLineBreaks => tr("修复断行", "Fix line breaks"),
             Transform::JoinLines => tr("合并为一行", "Join into one line"),
             Transform::Uppercase => tr("转为大写", "UPPERCASE"),
             Transform::Lowercase => tr("转为小写", "lowercase"),
@@ -64,6 +68,9 @@ impl Transform {
             Transform::ColorRgb => "color rgb 颜色",
             Transform::ColorHsl => "color hsl 颜色",
             Transform::TidyWhitespace => "trim whitespace tidy 空格 空行",
+            Transform::FixLineBreaks => {
+                "fix line breaks reflow unwrap pdf terminal claude codex 断行 换行 缩进 终端 论文"
+            }
             Transform::JoinLines => "join lines one line pdf 换行 合并",
             Transform::Uppercase => "upper case uppercase 大小写 大写",
             Transform::Lowercase => "lower case lowercase 大小写 小写",
@@ -89,6 +96,8 @@ impl Transform {
             Transform::TidyWhitespace => {
                 matches!(clip.kind, Kind::Text | Kind::Code).then(|| tidy_whitespace(text))
             }
+            // 去掉 PDF、终端折行留下的换行和缩进，段落、列表保留
+            Transform::FixLineBreaks => (clip.kind == Kind::Text).then(|| reflow::fix(text)),
             Transform::JoinLines => (clip.kind == Kind::Text).then(|| join_lines(text)),
             Transform::Uppercase => {
                 (clip.kind == Kind::Text && has_ascii_alpha(text)).then(|| text.to_uppercase())
@@ -565,12 +574,12 @@ fn tidy_whitespace(text: &str) -> String {
     out.join("\n")
 }
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}') || is_cjk_punct(c)
 }
 
 /// 中文标点、全角符号
-fn is_cjk_punct(c: char) -> bool {
+pub(crate) fn is_cjk_punct(c: char) -> bool {
     matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
 }
 

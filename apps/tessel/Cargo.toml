@@ -25,6 +25,9 @@ velopack = "=1.2.161"
 # 检查更新（velopack 已经依赖它，不会多引入新的库）
 ureq = "3"
 serde_json.workspace = true
+# 二维码（把一条记录带到手机上）：qrcodegen 生成，image 编码成 PNG 显示
+qrcodegen = "1.8"
+image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

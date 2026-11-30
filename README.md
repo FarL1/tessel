@@ -51,7 +51,8 @@ If you're looking for any of these, Tessel is that kind of app:
 | After a restart | Cleared (except pinned items) | Everything is kept |
 | Search | Basic filtering | Full-text search, text inside screenshots (OCR), filters by app and type, pinyin initials for Chinese text |
 | Pasting | Pick an item to paste | `Enter` pastes into the previous window; `Ctrl+1–9` quick paste; a paste queue |
-| Working with content | — | Format JSON, strip tracking parameters from links, convert colors, edit before pasting… |
+| Working with content | — | Fix the line breaks in text copied from PDFs and terminals, format JSON, strip tracking parameters from links, convert colors, edit before pasting… |
+| Taking it to your phone | — | Show a QR code and scan it (no network needed) |
 | Where your data lives | On your PC (optional cloud sync) | Only on your PC, open source |
 
 ## Why Tessel
@@ -108,10 +109,11 @@ Tessel lives in the system tray. Press **`Alt+V`** in any app to open it.
 | `Ctrl+O` | Open: links in the browser, files in File Explorer, images in the default viewer |
 | `Ctrl+E` | Edit the text: `Ctrl+S` saves, `Ctrl+Enter` saves and pastes, `Esc` discards |
 | `Ctrl+Q` | Add to / remove from the paste queue (see below) |
+| `Ctrl+Shift+Q` | Queue mode on / off (see below) |
 | `Ctrl+T` | Pin the popup on top (or click the pin): it stays open when you click elsewhere or paste, and pastes go to the window you used last |
 | `Ctrl+N` | New snippet (see below) |
 | `F2` | Add a note: give the item a name or group it with `#tags` (notes show in the list and are searchable) |
-| `Ctrl+K` | Action menu: copy without pasting, format JSON, strip tracking parameters, convert colors, join lines… (only what applies to the item) |
+| `Ctrl+K` | Action menu: copy without pasting, show a QR code, fix line breaks, format JSON, strip tracking parameters, convert colors, join lines… (only what applies to the item) |
 | `Ctrl+,` | Settings |
 | `Esc` | Close |
 
@@ -129,7 +131,14 @@ For example: `invoice app:outlook -draft`.
 
 **Paste queue**: to paste several pieces one after another (say, into a form), press `Ctrl+Q` on each of them in the popup
 (their position in the queue shows on the right). Then go to the target app: each press of **`Alt+Shift+V`** pastes the next one,
-and a hint at the bottom of the screen shows how many are left.
+and a hint on screen shows how many are left. A second after the last queued paste, the clipboard goes back to what it held before,
+so a plain `Ctrl+V` still pastes what you copied yourself (unless you copied something new in the meantime).
+To collect as you go, turn on **queue mode** (`Ctrl+Shift+Q`, the queue button at the top of the popup, or the tray menu):
+everything you copy from then on joins the end of the queue by itself, until you turn it off.
+If you only meant to copy and paste something normally, click "Unqueue" on the hint that appears.
+To paste the whole queue in one go, open the action menu (`Ctrl+K`) and pick "Paste the whole queue at once" (one item per line),
+or paste it as a table row or column: Excel, WPS and Google Sheets put each item in its own cell, multi-line items stay in one cell,
+and long numbers such as ID numbers stay text. Images can't be merged, so they stay in the queue.
 
 **Snippets and templates**: save text you reuse (reply templates, signatures, addresses, commands) as snippets. Press `Ctrl+N` to create one, or pick "Save as snippet" in the `Ctrl+K` menu.
 Snippets are never cleaned up, live under the Snippets category, and their variables are filled in when you paste:
@@ -147,12 +156,26 @@ For example, `Hi {cursor}, here is the report for {date}.` pastes with the curso
 
 **Text in images (OCR)**: text in images and screenshots you copy is recognized in the background with the OCR built into Windows (offline, nothing to download), so you can search for it. The image preview shows the text, and the `Ctrl+K` menu can paste it. Recognition uses your Windows display language; on Chinese Windows, English text in images is recognized less reliably.
 
+**Line breaks fixed automatically**: text copied from a PDF reader or a terminal (Claude Code, Gemini CLI and other AI coding agents)
+ends every line with a hard line break left by wrapping, and terminals add indentation too. Tessel fixes it as you copy and puts the result
+back on the clipboard: wrapped lines are joined, hyphens at line ends are removed, and paragraphs, lists and code stay as they are.
+Click "Undo" on the copy hint to get the original back (it also stays in the history).
+This only applies to PDF readers and terminal programs, and ordinary command output in a terminal (file lists, logs) is left alone.
+The terminal inside VS Code and other editors can't be told apart from the editor, so it isn't fixed automatically; pick "Fix line breaks" in the `Ctrl+K` menu when you need it.
+You can turn this off in Settings (`fix_line_breaks`).
+
+**QR code**: to take a link, an address or a pickup code to your phone, press `Ctrl+K`, pick "Show as a QR code" and scan it.
+The content is inside the code itself: nothing goes online and you don't need an app on your phone.
+
 **Copy hint**: after each copy, a small hint at the bottom of the screen shows what was copied and fades out after 1.5 seconds.
-It never takes the focus away from what you're typing. You can turn it off in Settings.
+It never takes the focus away from what you're typing. In Settings you can move it to the bottom right, top right or top of the screen, or turn it off.
 
 **Mouse**: click to select, double-click to paste. Right-click any item (or the preview) for the action menu. Hover over a row for Pin and More buttons. The preview has buttons for copy, edit, note, pin and open; you can select part of its text and copy it with `Ctrl+C`. The key hints in the footer are clickable too.
 
-Also: drag the empty space at the top to move the window and drag its edges to resize it (both are remembered); click "● Recording" to pause recording; the tray menu has pause, start with Windows, settings, reset window position and size, and clear history.
+Also: drag the empty space at the top to move the window and drag its edges to resize it (both are remembered); click "● Recording" to pause recording; the tray menu has capture current clipboard, queue mode, pause, start with Windows, settings, reset window position and size, and clear history.
+
+Tessel also records what was already on the clipboard when it starts, so something you copied before starting it isn't lost.
+To record the clipboard again at any time (say, after recording was paused), use "Capture current clipboard" in the tray menu or `tessel-cli capture`.
 
 ## Settings
 
@@ -166,7 +189,9 @@ The Settings window reads and writes `config.toml` in the data folder. You can a
 | `queue_hotkey` | `"Alt+Shift+V"` | Paste-queue hotkey: each press pastes the next queued item; `""` turns it off |
 | `max_items` | `5000` | How many items to keep (pinned items don't count) |
 | `auto_paste` | `true` | Paste on selection; `false` only copies to the clipboard |
-| `copy_toast` | `true` | Show a hint at the bottom of the screen after each copy |
+| `copy_toast` | `true` | Show a hint on screen after each copy |
+| `toast_position` | `"bottom"` | Where hints appear: `"bottom"`, `"bottom-right"`, `"top-right"` or `"top"` |
+| `fix_line_breaks` | `true` | Fix line breaks automatically in text copied from PDF readers and terminals |
 | `check_updates` | `true` | Check GitHub once a day for a new version |
 | `language` | `"system"` | Interface language: `"system"` (follows Windows) / `"zh"` / `"en"` |
 | `theme` | `"system"` | `"system"` / `"light"` / `"dark"` |
@@ -190,9 +215,10 @@ tessel-cli copy --snippet signature    # put the snippet whose note contains "si
 tessel-cli export backup.jsonl         # export (--kept: only pinned items and snippets); import to bring it back
 tessel-cli show                        # open the popup of the running Tessel (also: settings)
 tessel-cli paste-next                  # paste the next queued item into the active window
+tessel-cli capture                     # record what is on the clipboard right now
 ```
 
-Most commands work on the data directly; `show`, `settings` and `paste-next` need Tessel to be running.
+Most commands work on the data directly; `show`, `settings`, `paste-next` and `capture` need Tessel to be running.
 
 ## Privacy
 

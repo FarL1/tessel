@@ -4,18 +4,20 @@
 
 pub mod backup;
 pub mod classify;
+pub mod combine;
 pub mod config;
 pub mod i18n;
 pub mod instance;
 pub mod model;
 pub mod pinyin_index;
 pub mod query;
+pub mod reflow;
 pub mod store;
 pub mod template;
 pub mod time;
 pub mod transform;
 
-pub use config::{Config, ThemePref};
+pub use config::{Config, ThemePref, ToastPosition};
 pub use i18n::{LanguagePref, tr};
 pub use model::{Clip, Filter, ImageInfo, Kind, NewClip, Payload, RichFormats};
 pub use query::Query;

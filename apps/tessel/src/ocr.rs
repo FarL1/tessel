@@ -60,7 +60,11 @@ pub fn spawn(dir: PathBuf, tx: async_channel::Sender<AppCommand>) -> Option<mpsc
                             t0.elapsed().as_secs_f64() * 1000.0
                         ));
                         if store.set_ocr(&uuid, &text).is_ok() && !text.is_empty() {
-                            let _ = tx.try_send(AppCommand::ClipboardChanged { notify: false });
+                            let _ = tx.try_send(AppCommand::ClipboardChanged {
+                                notify: false,
+                                copied: None,
+                                reflowed: None,
+                            });
                         }
                     }
                 }

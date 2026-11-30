@@ -232,6 +232,35 @@ impl Store {
         self.keep = keep;
     }
 
+    /// 内容和最近的一条记录相同时返回它的 uuid（启动时读取剪贴板：内容没变就不用再记一次，
+    /// 否则每次启动都会给它的使用次数加一）
+    pub fn latest_if_same(&self, payload: &Payload) -> Result<Option<String>> {
+        let hash = match payload {
+            Payload::Text(text) => {
+                let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
+                text_hash(classify_text(&text).0, &text)
+            }
+            Payload::Files(files) => text_hash(Kind::File, &files.join("\n")),
+            Payload::Image { png, .. } => image_hash(png),
+        };
+        let latest: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT hash, uuid FROM clips ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(latest.and_then(|(h, uuid)| (h == hash).then_some(uuid)))
+    }
+
+    /// 位置编号（[`record`](Self::record) 的返回值）对应的记录 uuid；之后又被使用、删除过时返回 `None`
+    pub fn uuid_at(&self, seq: i64) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT uuid FROM clips WHERE seq = ?1", [seq], |r| r.get(0))
+            .optional()
+    }
+
     /// 记录一条新采集的内容。内容相同（哈希相同）时不新增，而是把已有记录提到最前。
     /// 返回记录的 seq；空内容返回 `None`。
     pub fn record(&mut self, new: NewClip) -> Result<Option<i64>> {
@@ -866,6 +895,38 @@ mod tests {
         assert_eq!(all[0].source.as_deref(), Some("微信"));
         // 空白内容不记录
         assert_eq!(store.record(text("   \n ", "x")).unwrap(), None);
+    }
+
+    #[test]
+    fn latest_if_same_and_uuid_at() {
+        let mut store = temp_store("latest");
+        let text_payload = |s: &str| Payload::Text(s.into());
+        assert_eq!(store.latest_if_same(&text_payload("第一条")).unwrap(), None);
+        let a = store.record(text("第一条", "记事本")).unwrap().unwrap();
+        let uuid = store.uuid_at(a).unwrap().unwrap();
+        assert_eq!(
+            store.latest_if_same(&text_payload("第一条")).unwrap(),
+            Some(uuid.clone())
+        );
+        store.record(text("https://example.com", "Chrome")).unwrap();
+        assert_eq!(store.latest_if_same(&text_payload("第一条")).unwrap(), None);
+        // 链接类型也按同样的方式算哈希
+        let link = text_payload("https://example.com");
+        assert!(store.latest_if_same(&link).unwrap().is_some());
+        // 再次使用后位置变了，旧位置找不到；uuid 不变
+        let a2 = store.record(text("第一条", "记事本")).unwrap().unwrap();
+        assert_eq!(store.uuid_at(a).unwrap(), None);
+        assert_eq!(store.uuid_at(a2).unwrap(), Some(uuid));
+        let files = Payload::Files(vec!["C:/a.txt".into(), "C:/b.txt".into()]);
+        store
+            .record(NewClip {
+                payload: files.clone(),
+                source: None,
+                from_self: false,
+                rich: Default::default(),
+            })
+            .unwrap();
+        assert!(store.latest_if_same(&files).unwrap().is_some());
     }
 
     #[test]

@@ -12,16 +12,24 @@ pub enum Request {
     Settings,
     /// 粘贴队列里的下一条（和队列热键一样）
     PasteNext,
+    /// 读取当前剪贴板（和托盘"读取当前剪贴板"一样）
+    Capture,
 }
 
 impl Request {
-    pub const ALL: [Request; 3] = [Request::Show, Request::Settings, Request::PasteNext];
+    pub const ALL: [Request; 4] = [
+        Request::Show,
+        Request::Settings,
+        Request::PasteNext,
+        Request::Capture,
+    ];
 
     fn kind(self) -> &'static str {
         match self {
             Request::Show => "ShowRequest",
             Request::Settings => "SettingsRequest",
             Request::PasteNext => "PasteNextRequest",
+            Request::Capture => "CaptureRequest",
         }
     }
 

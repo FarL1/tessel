@@ -13,7 +13,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use tessel_clipboard::WriteContent;
+use tessel_clipboard::{CaptureOutcome, WriteContent};
 use tessel_core::i18n::tr;
 use tessel_core::template::{self, Expanded};
 use tessel_core::time::{now_ms, relative as relative_time};
@@ -23,7 +23,8 @@ use tessel_core::{Clip, Config, Counts, Filter, Kind, Query, Store, ThemePref};
 use crate::action_menu::{self, ActionMenu, MenuAction};
 use crate::design::{self, Palette, parse_hex_color};
 use crate::toast::{self, Notice, Toast, Tone};
-use crate::{AppCommand, debug_log, log_line, win};
+use crate::{AppCommand, debug_log, log_line, qr, win};
+use tessel_core::combine::{self, Layout};
 
 actions!(
     clip_popup,
@@ -42,6 +43,7 @@ actions!(
         OpenSettings,
         OpenActionMenu,
         ToggleQueue,
+        ToggleQueueMode,
         StartEdit,
         EditNote,
         NewSnippet,
@@ -54,6 +56,43 @@ actions!(
 );
 
 const CONTEXT: &str = "ClipPopup";
+
+/// 剪贴板里现在是历史里的哪一条：(剪贴板序号, 记录 uuid)。采集线程每记下一条就更新，
+/// 序号和当前的对得上，才说明剪贴板没有在那之后被改过
+pub type ClipboardNow = Arc<std::sync::Mutex<Option<(u32, String)>>>;
+
+/// 粘贴队列粘完之后，等这么久再把剪贴板恢复成原来的内容（目标程序要先读完剪贴板；
+/// 有的程序读得慢，比如远程桌面、虚拟机）
+const RESTORE_DELAY: Duration = Duration::from_millis(1000);
+
+/// 弹窗里显示的二维码
+struct QrView {
+    image: qr::QrImage,
+    link: bool,
+    summary: SharedString,
+}
+
+/// 复制时自动修复了断行（PDF 阅读器、终端）。历史里记下的是修复后的，
+/// 剪贴板里还是原文，由界面线程把修复后的写回去
+#[derive(Clone, Debug)]
+pub struct Reflowed {
+    pub original: String,
+    pub fixed: String,
+    /// 读取原文时的剪贴板序号：写回之前剪贴板又变了（用户又复制了别的）就不写
+    pub sequence: u32,
+    /// 来源应用的显示名（还原时原文记进历史用）
+    pub source: Option<String>,
+}
+
+/// 粘贴队列粘完后要放回剪贴板的内容
+struct PendingRestore {
+    /// 第一次粘贴前剪贴板里的那条记录
+    original: String,
+    /// 最后一次粘贴写入剪贴板后的序号：之后序号变了，说明用户又复制了别的，不再恢复
+    written: u32,
+    /// 最后一次粘贴的记录（和原来的是同一条时不用恢复）
+    last: String,
+}
 /// 搜索框外面包的一层，键位上下文是 `ClipPopup > ClipSearch > Input`
 const SEARCH_CONTEXT: &str = "ClipSearch";
 
@@ -115,6 +154,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-,", OpenSettings, c),
             KeyBinding::new("ctrl-k", OpenActionMenu, c),
             KeyBinding::new("ctrl-q", ToggleQueue, c),
+            KeyBinding::new("ctrl-shift-q", ToggleQueueMode, c),
             KeyBinding::new("ctrl-e", StartEdit, c),
             KeyBinding::new("f2", EditNote, c),
             KeyBinding::new("ctrl-n", NewSnippet, c),
@@ -193,11 +233,23 @@ pub struct Popup {
     /// 还没处理的队列热键次数（等用户松开修饰键期间又按了几次）
     queue_requests: usize,
     queue_busy: bool,
+    /// 队列模式：之后用户复制的内容自动排到粘贴队列末尾。只在这次运行里有效
+    queue_mode: bool,
+    /// 队列模式在界面里切换时通知托盘
+    queue_mode_hook: Option<Box<dyn Fn(bool)>>,
+    /// 剪贴板里现在是哪条记录（采集线程更新）
+    clipboard_now: ClipboardNow,
+    /// 粘贴队列粘完后要恢复的剪贴板内容
+    restore: Option<PendingRestore>,
+    /// 每次粘贴队列加一：连续粘贴时只有最后一次的恢复定时器生效
+    restore_generation: usize,
     /// 正在编辑的记录
     editing: Option<String>,
     editor: Entity<TextareaState>,
     /// 正在写备注的记录（F2）
     note_for: Option<String>,
+    /// 正在显示的二维码
+    qr: Option<QrView>,
     note_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -313,9 +365,15 @@ impl Popup {
             queue: VecDeque::new(),
             queue_requests: 0,
             queue_busy: false,
+            queue_mode: false,
+            queue_mode_hook: None,
+            clipboard_now: ClipboardNow::default(),
+            restore: None,
+            restore_generation: 0,
             editing: None,
             editor,
             note_for: None,
+            qr: None,
             note_input,
             _subscriptions: subscriptions,
         };
@@ -335,7 +393,19 @@ impl Popup {
 
     /// 配置文件重新加载后调用
     pub fn apply_config(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
+        let toast_moved = config.toast_position != self.config.toast_position;
         self.config = config;
+        if toast_moved {
+            self.show_toast(
+                Notice::new(
+                    Tone::Info,
+                    Lucide::Check,
+                    tr("提示会显示在这里", "Hints will show here"),
+                )
+                .detail(self.config.toast_position.label()),
+                cx,
+            );
+        }
         self.config_error = None;
         self.apply_theme(window, cx);
         // 界面语言可能变了：输入框的占位文字是创建时设置的，要重新设置
@@ -486,22 +556,314 @@ impl Popup {
 
     fn show_toast(&self, notice: Notice, cx: &mut Context<Self>) {
         if let Some(toast) = &self.toast {
-            toast.update(cx, |t, cx| t.show(notice, cx));
+            let position = self.config.toast_position;
+            toast.update(cx, |t, cx| t.show(notice, position, cx));
         }
     }
 
-    /// 采集线程写入了新内容。`notify`：用户自己复制的（不是 Tessel 写回的），提示"已复制"
-    pub fn on_clipboard_changed(&mut self, notify: bool, cx: &mut Context<Self>) {
+    /// 采集线程写入了新内容。`notify`：用户自己复制的（不是 Tessel 写回的），提示"已复制"；
+    /// `copied`：用户复制（或手动读取）的那条的位置编号，队列模式下排到粘贴队列末尾；
+    /// `reflowed`：复制时自动修复了断行，把修复后的写回剪贴板
+    pub fn on_clipboard_changed(
+        &mut self,
+        notify: bool,
+        copied: Option<i64>,
+        reflowed: Option<Reflowed>,
+        cx: &mut Context<Self>,
+    ) {
+        let reflowed = reflowed.filter(|r| {
+            if tessel_clipboard::sequence_number() != r.sequence {
+                debug_log("[reflow] 剪贴板又变了，不写回修复后的文字".into());
+                return false;
+            }
+            match self.write_text(&r.fixed) {
+                Ok(()) => true,
+                Err(err) => {
+                    log_line(format!("[reflow] 写回修复后的文字失败：{err}"));
+                    false
+                }
+            }
+        });
+        let mut queued = None;
+        if self.queue_mode
+            && let Some(seq) = copied
+            && let Ok(Some(uuid)) = self.store.uuid_at(seq)
+        {
+            // 连续两次复制同样的内容只排一次
+            if self.queue.back() != Some(&uuid) {
+                self.queue.push_back(uuid);
+            }
+            queued = Some(self.queue.len());
+            debug_log(format!(
+                "[queue] 队列模式：已排队，共 {} 条",
+                self.queue.len()
+            ));
+        }
         if self.visible {
             self.refresh(cx);
+            if reflowed.is_some() {
+                self.status = Some(
+                    tr(
+                        "刚复制的文字已修复断行（Ctrl+K 里没有原文时，可在历史里找回）",
+                        "Line breaks fixed in what you just copied",
+                    )
+                    .into(),
+                );
+                cx.notify();
+            }
+            if let Some(n) = queued {
+                self.status = Some(
+                    trf!(
+                        "已加入粘贴队列 · 第 {n} 条",
+                        "Added to the paste queue · #{n}"
+                    )
+                    .into(),
+                );
+                cx.notify();
+            }
             return;
         }
+        // 修复了断行时总是提示一下（剪贴板里的文字被改过了，要让用户知道、能还原）
         if notify
-            && self.config.copy_toast
+            && (self.config.copy_toast || reflowed.is_some())
             && let Ok(latest) = self.store.search("", Filter::All, 1)
             && let Some(clip) = latest.first()
         {
-            self.show_toast(Notice::copied(clip), cx);
+            let mut notice = Notice::copied(clip);
+            if let Some(r) = reflowed {
+                notice.title = tr("已复制，已修复断行", "Copied, line breaks fixed").into();
+                let popup = cx.entity().downgrade();
+                notice = notice.action(tr("还原", "Undo"), move |cx| {
+                    let _ = popup.update(cx, |this, cx| this.undo_reflow(&r, cx));
+                });
+            }
+            if let Some(n) = queued {
+                notice.title = tr("已复制，已排队", "Copied and queued").into();
+                notice.tag = Some(trf!("队列第 {n} 条", "queue #{n}").into());
+                // 只是想普通地复制粘贴一下：一键从队列里拿掉
+                let popup = cx.entity().downgrade();
+                let uuid = clip.uuid.clone();
+                notice = notice.action(tr("不排队", "Unqueue"), move |cx| {
+                    let _ = popup.update(cx, |this, cx| this.unqueue_copied(&uuid, cx));
+                });
+            }
+            self.show_toast(notice, cx);
+        }
+    }
+
+    /// 提示上的"还原"：把复制的原文放回剪贴板，原文也记进历史（带上来源应用）
+    fn undo_reflow(&mut self, r: &Reflowed, cx: &mut Context<Self>) {
+        let original = r.original.as_str();
+        if let Err(err) = self.store.record(tessel_core::NewClip {
+            payload: tessel_core::Payload::Text(r.original.clone()),
+            rich: Default::default(),
+            source: r.source.clone(),
+            from_self: false,
+        }) {
+            log_line(format!("[reflow] 记录原文失败：{err}"));
+        }
+        let notice = match self.write_text(original) {
+            Ok(()) => {
+                log_line("[reflow] 提示上点了还原".into());
+                Notice::new(
+                    Tone::Info,
+                    Lucide::Undo2,
+                    tr("已还原成复制的原文", "Restored the original text"),
+                )
+                .detail(toast::text_summary(original))
+            }
+            Err(err) => Notice::new(
+                Tone::Warning,
+                Lucide::TriangleAlert,
+                tr("还原失败", "Could not restore"),
+            )
+            .detail(err),
+        };
+        self.show_toast(notice, cx);
+    }
+
+    /// 提示上的"不排队"：把刚排进去的这条（队列里最后出现的那次）拿掉
+    fn unqueue_copied(&mut self, uuid: &str, cx: &mut Context<Self>) {
+        let Some(i) = self.queue.iter().rposition(|u| u == uuid) else {
+            return;
+        };
+        self.queue.remove(i);
+        log_line(format!(
+            "[queue] 提示上点了不排队 · 还剩 {} 条",
+            self.queue.len()
+        ));
+        self.show_toast(
+            Notice::new(
+                Tone::Info,
+                Lucide::ListX,
+                tr("已移出粘贴队列", "Removed from the paste queue"),
+            )
+            .detail(if self.queue.is_empty() {
+                tr("队列空了", "The queue is empty").to_string()
+            } else {
+                trf!("还剩 {} 条", "{} left", self.queue.len())
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_clipboard_now(&mut self, now: ClipboardNow) {
+        self.clipboard_now = now;
+    }
+
+    /// 剪贴板里现在是历史里的哪一条；剪贴板在那之后又变过（还没记下来、暂停记录、
+    /// 来自忽略的应用等）时返回 `None`
+    fn clipboard_record(&self) -> Option<String> {
+        let (sequence, uuid) = self.clipboard_now.lock().ok()?.clone()?;
+        (sequence == tessel_clipboard::sequence_number()).then_some(uuid)
+    }
+
+    /// 粘贴队列粘完一会儿后把剪贴板恢复成原来的内容（连续粘贴时等最后一次）
+    fn schedule_restore(&mut self, cx: &mut Context<Self>) {
+        self.restore_generation += 1;
+        let generation = self.restore_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESTORE_DELAY).await;
+            let _ = this.update(cx, |this, _| {
+                if this.restore_generation == generation {
+                    this.restore_clipboard();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn restore_clipboard(&mut self) {
+        let Some(pending) = self.restore.take() else {
+            return;
+        };
+        if pending.original == pending.last {
+            return;
+        }
+        // 粘贴之后用户又复制了别的：那才是用户现在想要的，不覆盖
+        if tessel_clipboard::sequence_number() != pending.written {
+            debug_log("[queue] 粘贴后剪贴板又变了，不恢复".into());
+            return;
+        }
+        let Ok(Some(clip)) = self.store.get(&pending.original) else {
+            return;
+        };
+        match self.write_to_clipboard(&clip, false) {
+            Ok(()) => debug_log(format!("[queue] 已恢复剪贴板 · {}", clip.kind.label())),
+            Err(err) => log_line(format!("[queue] 恢复剪贴板失败：{err}")),
+        }
+    }
+
+    /// 托盘"读取当前剪贴板"的结果
+    pub fn on_manual_capture(&mut self, outcome: CaptureOutcome, cx: &mut Context<Self>) {
+        let warn = |title: &'static str, detail: &'static str| {
+            Notice::new(Tone::Warning, Lucide::ClipboardPaste, title).detail(detail)
+        };
+        let notice = match outcome {
+            CaptureOutcome::Recorded => {
+                let mut notice = Notice::new(
+                    Tone::Success,
+                    Lucide::ClipboardPaste,
+                    tr("已读取当前剪贴板", "Captured the clipboard"),
+                );
+                if let Ok(latest) = self.store.search("", Filter::All, 1)
+                    && let Some(clip) = latest.first()
+                {
+                    notice = notice.tag(clip.kind.label()).detail(toast::summary(clip));
+                }
+                notice
+            }
+            CaptureOutcome::Empty => warn(
+                tr("剪贴板是空的", "The clipboard is empty"),
+                tr("没有可以记录的内容", "There is nothing to capture"),
+            ),
+            CaptureOutcome::Private => warn(
+                tr("没有记录：内容带隐私标记", "Not captured: marked private"),
+                tr(
+                    "密码管理器等程序要求不记录这条内容",
+                    "The app that copied it (e.g. a password manager) asked not to record it",
+                ),
+            ),
+            CaptureOutcome::Ignored => warn(
+                tr("没有记录：来自忽略的应用", "Not captured: ignored app"),
+                tr(
+                    "可以在设置的\"忽略的应用\"里修改",
+                    "You can change this under \"Ignored apps\" in Settings",
+                ),
+            ),
+            CaptureOutcome::Paused => warn(
+                tr("暂停记录中", "Recording is paused"),
+                tr(
+                    "在托盘菜单里恢复记录",
+                    "Resume recording from the tray menu",
+                ),
+            ),
+            CaptureOutcome::Unsupported => warn(
+                tr("没有可记录的内容", "Nothing to capture"),
+                tr(
+                    "剪贴板是空的或格式不支持",
+                    "The clipboard is empty or holds an unsupported format",
+                ),
+            ),
+            CaptureOutcome::Busy => warn(
+                tr("剪贴板正被其他程序占用", "The clipboard is busy"),
+                tr("请稍后再试", "Please try again in a moment"),
+            ),
+        };
+        if self.visible {
+            self.refresh(cx);
+            self.status = Some(notice.title.clone());
+            cx.notify();
+        } else {
+            self.show_toast(notice, cx);
+        }
+    }
+
+    /// 托盘里的"队列模式"勾选项：界面里切换时同步它
+    pub fn on_queue_mode_changed(&mut self, hook: Box<dyn Fn(bool)>) {
+        self.queue_mode_hook = Some(hook);
+    }
+
+    /// 开关队列模式（托盘、Ctrl+Shift+Q、标题栏按钮）
+    pub fn set_queue_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.queue_mode = on;
+        if let Some(hook) = &self.queue_mode_hook {
+            hook(on);
+        }
+        let (title, detail) = if on {
+            (
+                tr("队列模式已开启", "Queue mode on"),
+                trf!(
+                    "之后复制的内容会自动排进粘贴队列 · {}",
+                    "Everything you copy now joins the paste queue · {}",
+                    self.queue_hotkey_hint()
+                ),
+            )
+        } else {
+            (
+                tr("队列模式已关闭", "Queue mode off"),
+                if self.queue.is_empty() {
+                    tr("复制的内容不再自动排队", "Copies no longer join the queue").to_string()
+                } else {
+                    trf!(
+                        "队列里还有 {} 条，仍可按热键粘贴",
+                        "{} still in the queue; the hotkey still pastes them",
+                        self.queue.len()
+                    )
+                },
+            )
+        };
+        log_line(format!("[queue] 队列模式 {}", if on { "开" } else { "关" }));
+        if self.visible {
+            // 底栏放不下完整说明（旁边的"队列模式 · N"标签已经说明了状态）
+            self.status = Some(title.into());
+            cx.notify();
+        } else {
+            self.show_toast(
+                Notice::new(Tone::Info, Lucide::ListPlus, title).detail(detail),
+                cx,
+            );
         }
     }
 
@@ -644,6 +1006,7 @@ impl Popup {
         // 没保存的修改直接丢弃（点到外面、按热键关闭时）
         self.editing = None;
         self.note_for = None;
+        self.qr = None;
         win::hide(self.hwnd);
         if restore_focus && let Some(prev) = self.prev_foreground {
             win::focus(prev);
@@ -891,6 +1254,88 @@ impl Popup {
         cx.notify();
     }
 
+    fn on_toggle_queue_mode(
+        &mut self,
+        _: &ToggleQueueMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_queue_mode(!self.queue_mode, cx);
+    }
+
+    /// 整个粘贴队列合并成一次粘贴（动作菜单）。文字和文件路径合并；
+    /// 图片合并不进文字，留在队列里继续用队列热键粘贴
+    fn paste_whole_queue(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        let t0 = Instant::now();
+        let mut texts = Vec::new();
+        let mut images = VecDeque::new();
+        for uuid in &self.queue {
+            // 排队之后被删掉的记录直接跳过
+            let Ok(Some(clip)) = self.store.get(uuid) else {
+                continue;
+            };
+            match clip.kind {
+                Kind::Image => images.push_back(uuid.clone()),
+                Kind::File => texts.push(clip.files().collect::<Vec<_>>().join("\n")),
+                _ => texts.push(
+                    self.snippet_expansion(&clip)
+                        .map_or_else(|| clip.content.clone(), |e| e.text),
+                ),
+            }
+        }
+        if texts.is_empty() {
+            self.status = Some(
+                tr(
+                    "队列里只有图片，图片不能合并成文字；请用队列热键逐条粘贴",
+                    "Only images are queued; images can't be merged, paste them one by one with the queue hotkey",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let combined = combine::combine(&texts, layout);
+        let text = combined.text.replace('\n', "\r\n");
+        let html = combined.html.as_deref().map(combine::cf_html);
+        let written = tessel_clipboard::write(
+            Some(self.hwnd),
+            WriteContent::RichText {
+                text: &text,
+                html: html.as_deref(),
+                rtf: None,
+            },
+        );
+        let n = texts.len();
+        log_line(format!(
+            "[queue] 合并粘贴 {n} 条（{layout:?}）· 留下 {} 张图片",
+            images.len()
+        ));
+        if written.is_ok() {
+            self.queue = images;
+        }
+        let what = match layout {
+            Layout::Lines => "合并的队列",
+            Layout::Row => "队列（表格一行）",
+            Layout::Column => "队列（表格一列）",
+        };
+        self.deliver(written, what, t0, 0, cx);
+        if !self.queue.is_empty() {
+            self.show_toast(
+                Notice::new(
+                    Tone::Info,
+                    Lucide::ListOrdered,
+                    trf!("已合并粘贴 {n} 条", "Pasted {n} items at once"),
+                )
+                .detail(trf!(
+                    "{} 张图片不能合并，还留在队列里",
+                    "{} images can't be merged and stay queued",
+                    self.queue.len()
+                )),
+                cx,
+            );
+        }
+    }
+
     fn clear_queue(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
         self.status = Some(tr("已清空粘贴队列", "Paste queue cleared").into());
@@ -949,12 +1394,55 @@ impl Popup {
             let Ok(Some(clip)) = self.store.get(&uuid) else {
                 continue;
             };
+            // 粘贴前剪贴板里是哪一条：连续粘贴时，剪贴板还是上一次写入的，就沿用最早记下的那条
+            let original = match self.restore.take() {
+                Some(r) if tessel_clipboard::sequence_number() == r.written => Some(r.original),
+                _ => self.clipboard_record(),
+            };
+            // 文件：排队之后被删除、移走的不再粘贴（粘出去的会是一个打不开的引用）
+            let (present, missing): (Vec<&str>, Vec<&str>) = if clip.kind == Kind::File {
+                clip.files().partition(|p| std::path::Path::new(p).exists())
+            } else {
+                Default::default()
+            };
+            if clip.kind == Kind::File && present.is_empty() {
+                self.restore = original.map(|original| PendingRestore {
+                    original,
+                    written: tessel_clipboard::sequence_number(),
+                    last: String::new(),
+                });
+                self.show_toast(
+                    Notice::new(
+                        Tone::Warning,
+                        Lucide::ListOrdered,
+                        tr("文件已经不在了，跳过这一条", "Files are gone; skipped"),
+                    )
+                    .detail(toast::summary(&clip))
+                    .tag(trf!("还剩 {} 条", "{} left", self.queue.len())),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
             let expansion = self.snippet_expansion(&clip);
             let t_write = Instant::now();
             let written = match &expansion {
                 Some(e) => self.write_text(&e.text),
+                None if !missing.is_empty() => {
+                    tessel_clipboard::write(Some(self.hwnd), WriteContent::Files(present))
+                }
                 None => self.write_to_clipboard(&clip, false),
             };
+            if written.is_ok()
+                && let Some(original) = original
+            {
+                self.restore = Some(PendingRestore {
+                    original,
+                    written: tessel_clipboard::sequence_number(),
+                    last: clip.uuid.clone(),
+                });
+                self.schedule_restore(cx);
+            }
             debug_log(format!(
                 "[queue] 写剪贴板 {}ms",
                 t_write.elapsed().as_millis()
@@ -1007,10 +1495,17 @@ impl Popup {
                 Lucide::ListOrdered,
                 tr("粘贴队列是空的", "The paste queue is empty"),
             )
-            .detail(tr(
-                "在 Tessel 里选中记录，按 Ctrl+Q 加入队列",
-                "Select an item in Tessel and press Ctrl+Q to queue it",
-            )),
+            .detail(if self.queue_mode {
+                tr(
+                    "队列模式开着：复制的内容会自动排队",
+                    "Queue mode is on: what you copy is queued automatically",
+                )
+            } else {
+                tr(
+                    "在 Tessel 里选中记录按 Ctrl+Q，或开启队列模式（Ctrl+Shift+Q）",
+                    "Press Ctrl+Q on an item in Tessel, or turn on queue mode (Ctrl+Shift+Q)",
+                )
+            }),
             cx,
         );
     }
@@ -1172,7 +1667,7 @@ impl Popup {
 
     /// 正在编辑正文或备注：这时不响应列表上的快捷键
     fn busy(&self) -> bool {
-        self.editing.is_some() || self.note_for.is_some()
+        self.editing.is_some() || self.note_for.is_some() || self.qr.is_some()
     }
 
     // ── 备注 ──
@@ -1318,6 +1813,13 @@ impl Popup {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
         debug_log(format!("[event] key_down {key:?} {mods:?}"));
+        // 显示二维码时按任意键关闭（Esc 交给 Dismiss 处理，免得连弹窗一起关掉）
+        if self.qr.is_some() && key != "escape" {
+            self.qr = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.menu.is_none()
             && !self.busy()
             && mods.control
@@ -1352,7 +1854,122 @@ impl Popup {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        // 先关掉二维码，再按一次才关弹窗
+        if self.qr.take().is_some() {
+            cx.notify();
+            return;
+        }
         self.hide(true, cx);
+    }
+
+    // ── 二维码 ──
+
+    fn show_qr(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(clip) = self.full_clip(pos) else {
+            return;
+        };
+        // 带变量的片段：展开后的文字
+        let text = self
+            .snippet_expansion(&clip)
+            .map_or_else(|| clip.content.clone(), |e| e.text);
+        let viewport = window.viewport_size();
+        let target = (f32::from(viewport.height) - 170.0).clamp(160.0, 320.0);
+        match qr::render(text.trim(), target, window.scale_factor()) {
+            Some(image) => {
+                debug_log(format!("[qr] {} 字节 · {:.0}px", text.len(), image.size));
+                self.qr = Some(QrView {
+                    image,
+                    link: clip.kind == Kind::Link,
+                    summary: toast::text_summary(&text).into(),
+                });
+            }
+            None => {
+                self.status = Some(
+                    tr(
+                        "内容太长，放不进二维码（大约 1200 个英文字母或 400 个汉字以内）",
+                        "Too long for a QR code (about 1,200 letters at most)",
+                    )
+                    .into(),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_qr(&self, qr: &QrView, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("qr-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(p.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.qr = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("qr-panel")
+                    .items_center()
+                    .gap_2()
+                    .p_4()
+                    .max_w(px(420.))
+                    .rounded(design::RADIUS_LG)
+                    .bg(p.popover)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow_lg()
+                    .child(
+                        // 深色主题下也用白底：手机扫码要黑白分明
+                        div()
+                            .p_1()
+                            .rounded(design::RADIUS_MD)
+                            .bg(gpui_kit::white())
+                            .child(img(qr.image.image.clone()).size(px(qr.image.size))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_color(p.text)
+                            .child(Icon::new(Lucide::QrCode).small())
+                            .child(if qr.link {
+                                tr(
+                                    "用手机扫一扫，在手机上打开",
+                                    "Scan to open it on your phone",
+                                )
+                            } else {
+                                tr(
+                                    "用手机扫一扫，把这段内容带走",
+                                    "Scan to take it with your phone",
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(qr.summary.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(p.text_faint)
+                            .child(div().child(tr(
+                                "内容就在二维码里，不经过网络",
+                                "The content is in the code itself; nothing goes online",
+                            )))
+                            .child(hint(&["Esc"], tr("关闭", "Close"), p)),
+                    ),
+            )
     }
 
     fn on_paste(&mut self, _: &PasteSelected, _: &mut Window, cx: &mut Context<Self>) {
@@ -1580,6 +2197,8 @@ impl Popup {
             MenuAction::NewSnippet => self.start_new_snippet(window, cx),
             MenuAction::ToggleQueue => self.toggle_queue(pos, cx),
             MenuAction::ClearQueue => self.clear_queue(cx),
+            MenuAction::PasteQueue(layout) => self.paste_whole_queue(layout, cx),
+            MenuAction::ShowQr => self.show_qr(pos, window, cx),
         }
     }
 
@@ -1873,6 +2492,39 @@ impl Popup {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.toggle_pause(cx)),
                     ),
+            )
+            // 队列模式：开着时复制的内容自动排队
+            .child(
+                div()
+                    .id("queue-mode")
+                    .occlude()
+                    .flex_none()
+                    .size(px(30.))
+                    .rounded(design::RADIUS_MD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .map(|d| {
+                        if self.queue_mode {
+                            d.bg(p.hover).text_color(p.accent)
+                        } else {
+                            d.text_color(p.text_muted)
+                                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.set_queue_mode(!this.queue_mode, cx)),
+                    )
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(tr(
+                            "队列模式（Ctrl+Shift+Q）：开启后复制的内容自动排进粘贴队列",
+                            "Queue mode (Ctrl+Shift+Q): everything you copy joins the paste queue",
+                        ))
+                        .build(window, cx)
+                    })
+                    .child(Icon::new(Lucide::ListPlus).small()),
             )
             // 钉在前台：按下后点击别处、粘贴之后都不收起
             .child(
@@ -2997,7 +3649,7 @@ impl Popup {
                 }
             })
             .child(div().flex_1())
-            .when(!self.queue.is_empty(), |d| {
+            .when(!self.queue.is_empty() || self.queue_mode, |d| {
                 d.child(
                     h_flex()
                         .flex_none()
@@ -3008,7 +3660,11 @@ impl Popup {
                         .bg(p.accent_soft)
                         .text_color(p.accent_text)
                         .child(Icon::new(Lucide::ListOrdered).xsmall())
-                        .child(trf!("队列 {}", "Queue {}", self.queue.len())),
+                        .child(if self.queue_mode {
+                            trf!("队列模式 · {}", "Queue mode · {}", self.queue.len())
+                        } else {
+                            trf!("队列 {}", "Queue {}", self.queue.len())
+                        }),
                 )
             })
             .map(|d| match (&self.config_error, &self.status) {
@@ -3062,6 +3718,10 @@ impl Render for Popup {
             .note_for
             .as_ref()
             .map(|uuid| self.render_note(uuid, &p));
+        let qr_panel = self
+            .qr
+            .as_ref()
+            .map(|qr| self.render_qr(qr, &p, cx).into_any_element());
         let menu = self.menu.as_ref().map(|menu| {
             let view = cx.entity().downgrade();
             menu.render(
@@ -3117,6 +3777,7 @@ impl Render for Popup {
             .on_action(cx.listener(Self::on_paste_plain))
             .on_action(cx.listener(Self::on_toggle_pin))
             .on_action(cx.listener(Self::on_toggle_keep_on_top))
+            .on_action(cx.listener(Self::on_toggle_queue_mode))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_open_settings))
@@ -3167,6 +3828,7 @@ impl Render for Popup {
                 )
                 .child(menu)
             })
+            .when_some(qr_panel, |d, panel| d.child(panel))
             .when_some(note_panel, |d, panel| {
                 d.child(
                     div()

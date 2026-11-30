@@ -29,8 +29,15 @@ max_items = 5000
 # 选中后的行为：true = 直接粘贴到之前的窗口；false = 只复制到剪贴板
 auto_paste = true
 
-# 每次复制成功时，在屏幕底部显示一个小提示
+# 每次复制成功时，在屏幕上显示一个小提示
 copy_toast = true
+
+# 提示显示的位置："bottom"（底部居中）、"bottom-right"（右下角）、"top-right"（右上角）、"top"（顶部居中）
+toast_position = "bottom"
+
+# 从 PDF 阅读器、终端（Claude Code 等 AI 编程助手）复制文字时，自动去掉折行留下的换行和缩进。
+# 复制提示上可以一键还原原文
+fix_line_breaks = true
 
 # 每天检查一次 GitHub 上有没有新版本（只读取公开的版本号，不发送任何个人数据）
 check_updates = true
@@ -85,6 +92,56 @@ impl ThemePref {
     }
 }
 
+/// 复制提示、粘贴队列进度等小提示显示在屏幕的哪里
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToastPosition {
+    /// 底部居中（任务栏上方）
+    #[default]
+    Bottom,
+    BottomRight,
+    TopRight,
+    /// 顶部居中
+    Top,
+}
+
+impl ToastPosition {
+    pub const ALL: [ToastPosition; 4] = [
+        ToastPosition::Bottom,
+        ToastPosition::BottomRight,
+        ToastPosition::TopRight,
+        ToastPosition::Top,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToastPosition::Bottom => "bottom",
+            ToastPosition::BottomRight => "bottom-right",
+            ToastPosition::TopRight => "top-right",
+            ToastPosition::Top => "top",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToastPosition::Bottom => tr("底部居中", "Bottom"),
+            ToastPosition::BottomRight => tr("右下角", "Bottom right"),
+            ToastPosition::TopRight => tr("右上角", "Top right"),
+            ToastPosition::Top => tr("顶部居中", "Top"),
+        }
+    }
+
+    /// 靠屏幕右边
+    pub fn is_right(self) -> bool {
+        matches!(self, ToastPosition::BottomRight | ToastPosition::TopRight)
+    }
+
+    /// 在屏幕上方
+    pub fn is_top(self) -> bool {
+        matches!(self, ToastPosition::Top | ToastPosition::TopRight)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -93,6 +150,8 @@ pub struct Config {
     pub max_items: usize,
     pub auto_paste: bool,
     pub copy_toast: bool,
+    pub toast_position: ToastPosition,
+    pub fix_line_breaks: bool,
     pub check_updates: bool,
     pub theme: ThemePref,
     pub language: LanguagePref,
@@ -108,6 +167,8 @@ impl Default for Config {
             max_items: 5000,
             auto_paste: true,
             copy_toast: true,
+            toast_position: ToastPosition::Bottom,
+            fix_line_breaks: true,
             check_updates: true,
             theme: ThemePref::System,
             language: LanguagePref::System,
@@ -200,6 +261,8 @@ impl Config {
         doc["hotkey"] = value(self.hotkey.as_str());
         doc["queue_hotkey"] = value(self.queue_hotkey.as_str());
         doc["copy_toast"] = value(self.copy_toast);
+        doc["toast_position"] = value(self.toast_position.as_str());
+        doc["fix_line_breaks"] = value(self.fix_line_breaks);
         doc["check_updates"] = value(self.check_updates);
         doc["max_items"] = value(self.max_items as i64);
         doc["auto_paste"] = value(self.auto_paste);
@@ -249,6 +312,7 @@ mod tests {
         assert_eq!(c.max_items, 5000);
         assert!(c.auto_paste);
         assert!(c.copy_toast);
+        assert!(c.fix_line_breaks);
         assert_eq!(c.queue_hotkey, "Alt+Shift+V");
         assert_eq!(c.theme, ThemePref::System);
         assert!(c.is_ignored(r"C:\Program Files\KeePassXC\keepassxc.EXE"));
@@ -265,6 +329,8 @@ mod tests {
         c.max_items = 20000;
         c.auto_paste = false;
         c.copy_toast = false;
+        c.toast_position = ToastPosition::TopRight;
+        c.fix_line_breaks = false;
         c.check_updates = false;
         c.queue_hotkey = String::new();
         c.theme = ThemePref::Dark;
@@ -307,5 +373,12 @@ max_items = \"many\"",
         assert!(Config::parse("max_items = 1").is_err());
         assert!(Config::parse("unknown_key = 1").is_err());
         assert!(Config::parse("theme = \"pink\"").is_err());
+        assert!(Config::parse("toast_position = \"left\"").is_err());
+        assert_eq!(
+            Config::parse("toast_position = \"bottom-right\"")
+                .unwrap()
+                .toast_position,
+            ToastPosition::BottomRight
+        );
     }
 }

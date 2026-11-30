@@ -9,6 +9,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use tessel_core::combine::Layout;
 use tessel_core::i18n::tr;
 use tessel_core::transform::{self, Transform};
 use tessel_core::trf;
@@ -50,6 +51,8 @@ gpui_kit::assets::icon_assets!(
         Link,
         Eraser,
         TextWrap,
+        Pilcrow,
+        QrCode,
         CaseUpper,
         CaseLower,
         Trash,
@@ -64,6 +67,8 @@ gpui_kit::assets::icon_assets!(
         Check,
         ListOrdered,
         ListPlus,
+        Rows3,
+        Columns3,
         ListX,
         SquarePen,
         StickyNote,
@@ -109,6 +114,10 @@ pub enum MenuAction {
     NewSnippet,
     ToggleQueue,
     ClearQueue,
+    /// 整个粘贴队列合并成一次粘贴
+    PasteQueue(Layout),
+    /// 显示二维码，用手机扫一扫带走
+    ShowQr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,6 +281,47 @@ impl ActionMenu {
                 .keywords("path text"),
             );
         }
+        // 整个粘贴队列一次粘出去（和当前选中的是哪条无关）
+        if queue_len > 0 {
+            let queue_entry = |layout, label, icon, detail: String, keywords| {
+                Entry::new(A::PasteQueue(layout), label, icon, Group::Paste)
+                    .detail(detail)
+                    .keywords(keywords)
+            };
+            entries.push(queue_entry(
+                Layout::Lines,
+                tr("合并粘贴整个队列", "Paste the whole queue at once"),
+                IconName::ListOrdered,
+                trf!(
+                    "队列里的 {queue_len} 条合成一段，每条一行",
+                    "All {queue_len} queued items, one per line"
+                ),
+                "queue merge join all 队列 合并 全部 一次",
+            ));
+            entries.push(queue_entry(
+                Layout::Row,
+                tr("整个队列粘贴为表格的一行", "Paste the queue as a table row"),
+                IconName::Columns3,
+                trf!(
+                    "{queue_len} 条放进同一行相邻的格子（Excel、WPS 表格）",
+                    "{queue_len} items into side-by-side cells (Excel, Sheets)"
+                ),
+                "queue table row excel 队列 表格 一行 横",
+            ));
+            entries.push(queue_entry(
+                Layout::Column,
+                tr(
+                    "整个队列粘贴为表格的一列",
+                    "Paste the queue as a table column",
+                ),
+                IconName::Rows3,
+                trf!(
+                    "{queue_len} 条从上往下各占一格（Excel、WPS 表格）",
+                    "{queue_len} items into cells top to bottom (Excel, Sheets)"
+                ),
+                "queue table column excel 队列 表格 一列 竖",
+            ));
+        }
         let open = match clip.kind {
             Kind::Link => Some((
                 tr("在浏览器中打开", "Open in browser"),
@@ -294,6 +344,25 @@ impl ActionMenu {
                     .keywords("open"),
             );
         }
+        if !matches!(clip.kind, Kind::Image | Kind::File) {
+            entries.push(
+                Entry::new(
+                    A::ShowQr,
+                    if clip.kind == Kind::Link {
+                        tr("用手机扫码打开", "Open on your phone (QR code)")
+                    } else {
+                        tr("显示二维码，用手机带走", "Show as a QR code for your phone")
+                    },
+                    IconName::QrCode,
+                    Group::Paste,
+                )
+                .detail(tr(
+                    "手机扫一扫就拿到这条内容，不联网、不用装 App",
+                    "Scan it with your phone; no network or app needed",
+                ))
+                .keywords("qr qrcode code phone mobile scan 二维码 手机 扫码 扫一扫 传"),
+            );
+        }
 
         for (t, output) in transform::available(clip) {
             let icon = match t {
@@ -305,6 +374,7 @@ impl ActionMenu {
                     IconName::Palette
                 }
                 Transform::TidyWhitespace => IconName::Eraser,
+                Transform::FixLineBreaks => IconName::Pilcrow,
                 Transform::JoinLines => IconName::TextWrap,
                 Transform::Uppercase => IconName::CaseUpper,
                 Transform::Lowercase => IconName::CaseLower,

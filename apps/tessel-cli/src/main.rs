@@ -90,6 +90,9 @@ enum Command {
     Settings,
     /// Paste the next item of the paste queue into the active window / 粘贴队列的下一条
     PasteNext,
+    /// Record what is on the clipboard right now, e.g. copied before Tessel started
+    /// (Tessel must be running) / 读取当前剪贴板（比如 Tessel 启动之前复制的内容）
+    Capture,
 }
 
 #[derive(Args)]
@@ -303,6 +306,7 @@ fn run(command: Command, dir: &std::path::Path) -> Result<(), String> {
         Command::Show => signal(Request::Show),
         Command::Settings => signal(Request::Settings),
         Command::PasteNext => signal(Request::PasteNext),
+        Command::Capture => signal(Request::Capture),
         Command::Import { file } => {
             let f = std::fs::File::open(&file)
                 .map_err(|e| trf!("无法打开文件：{e}", "Could not open the file: {e}"))?;

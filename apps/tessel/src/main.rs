@@ -17,6 +17,7 @@ mod action_menu;
 mod design;
 #[cfg(windows)]
 mod ocr;
+mod qr;
 mod settings;
 mod toast;
 mod ui;
@@ -32,8 +33,9 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tessel_clipboard::{CaptureOutcome, Captured, Trigger, Watcher};
 use tessel_core::i18n::{self, tr};
-use tessel_core::{Config, Payload, Store, trf};
+use tessel_core::{Config, Payload, Store, reflow, trf};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton as TrayButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
@@ -62,16 +64,24 @@ pub fn debug_log(line: String) {
 }
 
 /// 从热键、托盘、采集线程、第二个实例等各处汇集到 GPUI 主线程的命令
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum AppCommand {
     /// 热键：显示 ↔ 隐藏
     Toggle(Instant),
     /// 托盘、再次启动：只显示（已经显示就保持）
     Show(Instant),
-    /// 采集线程写入了新内容。`notify`：是用户自己复制的（不是 Tessel 写回的），要提示"已复制"
+    /// 采集线程写入了新内容。`notify`：是用户自己复制的（不是 Tessel 写回的），要提示"已复制"；
+    /// `copied`：用户复制（或手动读取）的内容的位置编号，队列模式下排进粘贴队列
     ClipboardChanged {
         notify: bool,
+        copied: Option<i64>,
+        /// 复制时自动修复了断行（记下的是修复后的；剪贴板里还是原文，由界面线程写回）
+        reflowed: Option<ui::Reflowed>,
     },
+    /// 托盘"读取当前剪贴板"：立即读取一次（不受暂停影响）
+    CaptureClipboard,
+    /// 托盘"队列模式"被点击（muda 已经切换了勾选状态）
+    QueueModeToggled,
     /// 粘贴队列热键：粘贴队列里的下一条（带上按下热键的时刻，用来记录延迟）
     PasteNext(Instant),
     /// 配置文件被修改
@@ -190,6 +200,8 @@ struct TrayItems {
     update: MenuItem,
     update_shown: bool,
     show: MenuItem,
+    capture: MenuItem,
+    queue_mode: CheckMenuItem,
     pause: CheckMenuItem,
     autostart: CheckMenuItem,
     settings: MenuItem,
@@ -212,6 +224,13 @@ fn set_tray_texts(items: &TrayItems, hotkey_label: &str) {
         "显示 Tessel\t{hotkey_label}",
         "Show Tessel\t{hotkey_label}"
     ));
+    items
+        .capture
+        .set_text(tr("读取当前剪贴板", "Capture current clipboard"));
+    items.queue_mode.set_text(tr(
+        "队列模式（复制的内容自动排队）",
+        "Queue mode (copies join the paste queue)",
+    ));
     items.pause.set_text(tr("暂停记录", "Pause recording"));
     items
         .autostart
@@ -233,6 +252,8 @@ fn build_tray(
 ) -> Option<(tray_icon::TrayIcon, TrayItems)> {
     // 文字由 set_tray_texts 统一设置
     let show = MenuItem::new("", true, None);
+    let capture = MenuItem::new("", true, None);
+    let queue_mode = CheckMenuItem::new("", true, false, None);
     let pause = CheckMenuItem::new("", true, false, None);
     let autostart = CheckMenuItem::new("", true, win::autostart_enabled(), None);
     let settings = MenuItem::new("", true, None);
@@ -244,7 +265,9 @@ fn build_tray(
     let menu = Menu::new();
     menu.append_items(&[
         &show,
+        &capture,
         &sep(),
+        &queue_mode,
         &pause,
         &autostart,
         &settings,
@@ -258,6 +281,8 @@ fn build_tray(
 
     let routes = [
         (show.id().clone(), None),
+        (capture.id().clone(), Some(AppCommand::CaptureClipboard)),
+        (queue_mode.id().clone(), Some(AppCommand::QueueModeToggled)),
         (pause.id().clone(), Some(AppCommand::PauseToggled)),
         (autostart.id().clone(), Some(AppCommand::AutostartToggled)),
         (settings.id().clone(), Some(AppCommand::OpenSettingsWindow)),
@@ -269,7 +294,7 @@ fn build_tray(
     let menu_tx = tx.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if let Some((_, cmd)) = routes.iter().find(|(id, _)| *id == event.id) {
-            let _ = menu_tx.try_send(cmd.unwrap_or(AppCommand::Show(Instant::now())));
+            let _ = menu_tx.try_send(cmd.clone().unwrap_or(AppCommand::Show(Instant::now())));
         }
     }));
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -297,6 +322,8 @@ fn build_tray(
         update,
         update_shown: false,
         show,
+        capture,
+        queue_mode,
         pause,
         autostart,
         settings,
@@ -617,23 +644,56 @@ fn main() {
 
     // 剪贴板采集线程
     let paused = Arc::new(AtomicBool::new(false));
-    match Store::open(&dir) {
+    let clipboard_now = ui::ClipboardNow::default();
+    let watcher: Option<Watcher> = match Store::open(&dir) {
         Ok(store) => {
             let store = std::cell::RefCell::new(store);
             let tx = tx.clone();
             let ignore_cfg = shared_config.clone();
             let keep_cfg = shared_config.clone();
+            let reflow_cfg = shared_config.clone();
+            let clipboard_now = clipboard_now.clone();
             let result = tessel_clipboard::spawn_watcher(
                 paused.clone(),
                 move |exe| ignore_cfg.read().is_ok_and(|c| c.is_ignored(exe)),
-                move |clip| {
+                move |mut clip, captured| {
+                    let Captured {
+                        trigger, sequence, ..
+                    } = captured;
+                    // 从 PDF 阅读器、终端复制的文字：去掉折行留下的换行和缩进，记下修复后的
+                    let mut reflowed = None;
+                    if trigger == Trigger::Copied
+                        && !clip.from_self
+                        && reflow_cfg.read().is_ok_and(|c| c.fix_line_breaks)
+                        && let Some(source) =
+                            captured.app.as_deref().and_then(reflow::source_of_app)
+                        && let Payload::Text(text) = &clip.payload
+                        && let Some(fixed) = reflow::auto(text, source)
+                    {
+                        // 和写回剪贴板的完全一样（Windows 惯用 CRLF），写回后再读到时才认得出是同一条
+                        let fixed = fixed.replace('\n', "\r\n");
+                        let Payload::Text(original) =
+                            std::mem::replace(&mut clip.payload, Payload::Text(fixed.clone()))
+                        else {
+                            unreachable!()
+                        };
+                        // 富格式对应的是原文，不能再用
+                        clip.rich = Default::default();
+                        debug_log(format!("[reflow] 修复断行 · {source:?}"));
+                        reflowed = Some(ui::Reflowed {
+                            original,
+                            fixed,
+                            sequence,
+                            source: clip.source.clone(),
+                        });
+                    }
                     let kind = match &clip.payload {
                         Payload::Text(_) => "文本",
                         Payload::Files(_) => "文件",
                         Payload::Image { .. } => "图片",
                     };
                     let source = clip.source.clone().unwrap_or_default();
-                    let notify = !clip.from_self;
+                    let from_self = clip.from_self;
                     let is_image = matches!(clip.payload, Payload::Image { .. });
                     let rich = if clip.rich.is_empty() {
                         ""
@@ -641,13 +701,46 @@ fn main() {
                         " · 含格式"
                     };
                     let mut store = store.borrow_mut();
+                    // 剪贴板里现在是历史里的哪一条（粘贴队列粘完后用它恢复剪贴板）
+                    let remember = |uuid: String| {
+                        if let Ok(mut now) = clipboard_now.lock() {
+                            *now = Some((sequence, uuid));
+                        }
+                    };
+                    // 启动时剪贴板里还是上次记下的内容：不用再记一次（否则每次启动使用次数都加一）
+                    if trigger == Trigger::Startup
+                        && let Ok(Some(uuid)) = store.latest_if_same(&clip.payload)
+                    {
+                        debug_log(format!(
+                            "[capture] 启动时的剪贴板内容已经是最新一条 · {kind}"
+                        ));
+                        remember(uuid);
+                        return;
+                    }
                     if let Ok(cfg) = keep_cfg.read() {
                         store.set_keep(cfg.max_items);
                     }
                     match store.record(clip) {
                         Ok(Some(seq)) => {
-                            debug_log(format!("[capture] {kind}{rich} · {source} · seq={seq}"));
-                            let _ = tx.try_send(AppCommand::ClipboardChanged { notify });
+                            if let Ok(Some(uuid)) = store.uuid_at(seq) {
+                                remember(uuid);
+                            }
+                            let why = match trigger {
+                                Trigger::Copied => "",
+                                Trigger::Startup => " · 启动前的内容",
+                                Trigger::Manual => " · 手动读取",
+                            };
+                            debug_log(format!(
+                                "[capture] {kind}{rich} · {source} · seq={seq}{why}"
+                            ));
+                            // 只有刚复制的才提示"已复制"；Tessel 自己写回的、启动前就有的不进队列
+                            let notify = trigger == Trigger::Copied && !from_self;
+                            let copied = (trigger != Trigger::Startup && !from_self).then_some(seq);
+                            let _ = tx.try_send(AppCommand::ClipboardChanged {
+                                notify,
+                                copied,
+                                reflowed,
+                            });
                             if is_image && let Some(wake) = &ocr_wake {
                                 let _ = wake.send(());
                             }
@@ -657,12 +750,19 @@ fn main() {
                     }
                 },
             );
-            if let Err(err) = result {
-                log_line(format!("[error] 启动剪贴板监听失败：{err}"));
+            match result {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    log_line(format!("[error] 启动剪贴板监听失败：{err}"));
+                    None
+                }
             }
         }
-        Err(err) => log_line(format!("[error] 采集线程无法打开数据库：{err}")),
-    }
+        Err(err) => {
+            log_line(format!("[error] 采集线程无法打开数据库：{err}"));
+            None
+        }
+    };
 
     // 第二个实例转来的请求：显示弹窗 / 打开设置
     {
@@ -670,7 +770,15 @@ fn main() {
             show,
             settings,
             paste_next,
+            capture,
         } = signals;
+        // 命令行 `tessel-cli capture`：和托盘"读取当前剪贴板"一样
+        let capture_tx = tx.clone();
+        std::thread::spawn(move || {
+            while capture.wait() {
+                let _ = capture_tx.try_send(AppCommand::CaptureClipboard);
+            }
+        });
         // 命令行 `tessel-cli paste-next`：和队列热键一样
         let paste_tx = tx.clone();
         std::thread::spawn(move || {
@@ -809,6 +917,13 @@ fn main() {
             .expect("failed to open window");
 
             popup.update(cx, |this, _| this.set_size_file(size_file, saved_size));
+            popup.update(cx, |this, _| this.set_clipboard_now(clipboard_now.clone()));
+            // 界面里切换"队列模式"时，同步托盘里的勾选状态
+            if let Some(item) = tray_items.as_ref().map(|t| t.queue_mode.clone()) {
+                popup.update(cx, |this, _| {
+                    this.on_queue_mode_changed(Box::new(move |on| item.set_checked(on)))
+                });
+            }
             if let Some(err) = startup_error {
                 popup.update(cx, |this, cx| this.set_config_error(err, cx));
             }
@@ -1113,6 +1228,18 @@ fn main() {
                                 hotkeys.active_spec(HotkeyRole::Popup),
                             );
                         }
+                        AppCommand::QueueModeToggled => {
+                            if let Some(items) = &tray_items {
+                                let want = items.queue_mode.is_checked();
+                                popup.update(cx, |this, cx| this.set_queue_mode(want, cx));
+                            }
+                        }
+                        AppCommand::CaptureClipboard => {
+                            let outcome =
+                                watcher.map_or(CaptureOutcome::Busy, |w| w.capture_now());
+                            log_line(format!("[capture] 手动读取剪贴板 → {outcome:?}"));
+                            popup.update(cx, |this, cx| this.on_manual_capture(outcome, cx));
+                        }
                         AppCommand::PauseToggled => {
                             if let Some(items) = &tray_items {
                                 let want = items.pause.is_checked();
@@ -1138,9 +1265,11 @@ fn main() {
                                 popup.update(cx, |this, cx| match cmd {
                                     AppCommand::Toggle(t0) => this.toggle(t0, window, cx),
                                     AppCommand::Show(t0) => this.show_if_hidden(t0, window, cx),
-                                    AppCommand::ClipboardChanged { notify } => {
-                                        this.on_clipboard_changed(notify, cx)
-                                    }
+                                    AppCommand::ClipboardChanged {
+                                        notify,
+                                        copied,
+                                        reflowed,
+                                    } => this.on_clipboard_changed(notify, copied, reflowed, cx),
                                     AppCommand::PasteNext(t0) => this.paste_next(t0, cx),
                                     AppCommand::ResetPosition => this.reset_position(),
                                     _ => {}

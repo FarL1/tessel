@@ -1,8 +1,10 @@
-//! 复制提示：屏幕底部中间的小胶囊，显示一下就淡出。
+//! 复制提示：屏幕底部中间（位置可以在设置里改）的小胶囊，显示一下就淡出。
 //!
-//! 是一个独立的小窗口：不抢焦点（WS_EX_NOACTIVATE）、鼠标可以点穿、不出现在任务栏里，
+//! 是一个独立的小窗口：不抢焦点（WS_EX_NOACTIVATE）、不出现在任务栏里，
 //! 所以不会打断正在进行的输入。粘贴队列的进度也用它来提示。
+//! 带按钮的提示（"不排队"）显示得久一些，鼠标停在上面时不会消失。
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -12,15 +14,21 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tessel_core::i18n::tr;
 use tessel_core::trf;
-use tessel_core::{Clip, Kind};
+use tessel_core::{Clip, Kind, ToastPosition};
 
 use crate::design::{Palette, parse_hex_color};
 use crate::win;
 
 pub const WINDOW_W: f32 = 460.0;
+/// 靠右显示时胶囊和窗口右边的距离（留出阴影的位置）
+const RIGHT_INSET: f32 = 14.0;
 pub const WINDOW_H: f32 = 84.0;
 /// 完整显示的时长（不含淡入淡出）
 const HOLD: Duration = Duration::from_millis(1500);
+/// 带按钮的提示：留出时间去点
+const ACTION_HOLD: Duration = Duration::from_millis(4000);
+/// 鼠标停在提示上时，每隔这么久再看一次移开了没有
+const HOVER_RECHECK: Duration = Duration::from_millis(400);
 const ENTER: Duration = Duration::from_millis(260);
 const LEAVE: Duration = Duration::from_millis(220);
 
@@ -42,6 +50,15 @@ pub struct Notice {
     pub detail: SharedString,
     /// 颜色记录显示一个色块
     pub swatch: Option<Hsla>,
+    /// 右侧的按钮（例如"不排队"）
+    pub action: Option<NoticeAction>,
+}
+
+/// 提示上的按钮：点击后执行 `run`，提示随即被新的提示替换或隐藏
+#[derive(Clone)]
+pub struct NoticeAction {
+    pub label: SharedString,
+    pub run: Rc<dyn Fn(&mut App)>,
 }
 
 impl Notice {
@@ -53,7 +70,20 @@ impl Notice {
             tag: None,
             detail: SharedString::default(),
             swatch: None,
+            action: None,
         }
+    }
+
+    pub fn action(
+        mut self,
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        self.action = Some(NoticeAction {
+            label: label.into(),
+            run: Rc::new(run),
+        });
+        self
     }
 
     pub fn tag(mut self, tag: impl Into<SharedString>) -> Self {
@@ -80,7 +110,6 @@ impl Notice {
 
 /// 一行内容摘要
 pub fn summary(clip: &Clip) -> String {
-    const MAX: usize = 36;
     match clip.kind {
         Kind::Image => clip
             .image
@@ -99,30 +128,36 @@ pub fn summary(clip: &Clip) -> String {
                 first.to_string()
             }
         }
-        _ => {
-            let line = clip
-                .content
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or_default();
-            let mut s: String = line.chars().take(MAX).collect();
-            let lines = clip.line_count();
-            if line.chars().count() > MAX || lines > 1 {
-                s.push('…');
-            }
-            if lines > 1 {
-                trf!("{s}  · {lines} 行", "{s}  · {lines} lines")
-            } else {
-                s
-            }
-        }
+        _ => text_summary(&clip.content),
+    }
+}
+
+/// 文字的一行摘要：第一行非空的内容，多行时带上行数
+pub fn text_summary(text: &str) -> String {
+    const MAX: usize = 36;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let mut s: String = line.chars().take(MAX).collect();
+    let lines = text.lines().count().max(1);
+    if line.chars().count() > MAX || lines > 1 {
+        s.push('…');
+    }
+    if lines > 1 {
+        trf!("{s}  · {lines} 行", "{s}  · {lines} lines")
+    } else {
+        s
     }
 }
 
 pub struct Toast {
     hwnd: isize,
     notice: Option<Notice>,
+    position: ToastPosition,
+    /// 鼠标停在提示上（带按钮的提示这时不消失）
+    hovered: bool,
     /// 每显示一次加一：新提示顶掉旧提示时，旧提示的定时器失效
     generation: usize,
     leaving: bool,
@@ -133,22 +168,44 @@ impl Toast {
         Self {
             hwnd,
             notice: None,
+            position: ToastPosition::default(),
+            hovered: false,
             generation: 0,
             leaving: false,
         }
     }
 
-    pub fn show(&mut self, notice: Notice, cx: &mut Context<Self>) {
+    pub fn show(&mut self, notice: Notice, position: ToastPosition, cx: &mut Context<Self>) {
         self.generation += 1;
         self.leaving = false;
+        let hold = if notice.action.is_some() {
+            ACTION_HOLD
+        } else {
+            HOLD
+        };
         self.notice = Some(notice);
-        win::place_bottom_center(self.hwnd);
+        self.position = position;
+        win::place_toast(self.hwnd, position);
         win::show_no_activate(self.hwnd);
         cx.notify();
 
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ENTER + HOLD).await;
+            cx.background_executor().timer(ENTER + hold).await;
+            loop {
+                // 鼠标停在带按钮的提示上：等它移开
+                let wait = this
+                    .update(cx, |t, _| {
+                        t.generation == generation
+                            && t.hovered
+                            && t.notice.as_ref().is_some_and(|n| n.action.is_some())
+                    })
+                    .unwrap_or(false);
+                if !wait {
+                    break;
+                }
+                cx.background_executor().timer(HOVER_RECHECK).await;
+            }
             let still_current = this
                 .update(cx, |t, cx| {
                     if t.generation == generation {
@@ -166,6 +223,7 @@ impl Toast {
                 if t.generation == generation {
                     win::hide(t.hwnd);
                     t.notice = None;
+                    t.hovered = false;
                     cx.notify();
                 }
             });
@@ -177,7 +235,14 @@ impl Toast {
 impl Render for Toast {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(cx.theme().is_dark());
-        let root = div().size_full().flex().items_center().justify_center();
+        // 靠右的位置：胶囊贴着窗口右边（窗口本身贴着屏幕右边）
+        let root = div().size_full().flex().items_center().map(|d| {
+            if self.position.is_right() {
+                d.justify_end().pr(px(RIGHT_INSET))
+            } else {
+                d.justify_center()
+            }
+        });
         let Some(notice) = &self.notice else {
             return root.into_any_element();
         };
@@ -241,6 +306,8 @@ impl Render for Toast {
                 ),
         };
         let pill = h_flex()
+            .id("toast-pill")
+            .on_hover(cx.listener(|t, hovered: &bool, _, _| t.hovered = *hovered))
             .relative()
             .max_w(px(WINDOW_W - 40.))
             .h(px(40.))
@@ -287,20 +354,47 @@ impl Render for Toast {
                         .text_color(detail_color)
                         .child(tag),
                 )
+            })
+            .when_some(notice.action.clone(), |d, action| {
+                d.pr(px(7.)).child(
+                    div()
+                        .id("toast-action")
+                        .flex_none()
+                        .ml(px(2.))
+                        .px(px(10.))
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent_text)
+                        .bg(p.accent_soft)
+                        .hover(move |s| s.bg(p.accent).text_color(hsla(0., 0., 1., 1.)))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            // 回调会更新弹窗、再显示新提示（更新这个提示窗口）：放到这次事件处理之后
+                            let run = action.run.clone();
+                            cx.defer(move |cx| run(cx));
+                        })
+                        .child(action.label.clone()),
+                )
             });
 
+        // 进出场的移动方向：在屏幕上方时从上面滑进来
+        let dir = if self.position.is_top() { -1. } else { 1. };
         let pill = if self.leaving {
             pill.with_animation(
                 ("toast-leave", self.generation),
                 Animation::new(LEAVE).with_easing(ease_in_out),
-                |el, t| el.opacity(1.0 - t).top(px(t * 4.)),
+                move |el, t| el.opacity(1.0 - t).top(px(t * 4. * dir)),
             )
             .into_any_element()
         } else {
             pill.with_animation(
                 ("toast-enter", self.generation),
                 Animation::new(ENTER).with_easing(ease_out_quint()),
-                |el, t| el.opacity(t).top(px((1.0 - t) * 10.)),
+                move |el, t| el.opacity(t).top(px((1.0 - t) * 10. * dir)),
             )
             .into_any_element()
         };
