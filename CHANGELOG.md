@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [0.2.3] - 2026-11-30
+
 ### 新增
 
 - 队列模式：按 `Ctrl+Shift+Q`、点弹窗顶部的队列按钮或在托盘菜单里勾选后，之后复制的每一条都会自动排到粘贴队列末尾（连续复制同样的内容只排一次；Tessel 自己粘贴时写回剪贴板的不算），再用队列热键依次粘贴。开着时底栏显示"队列模式 · N"，复制提示里显示排在第几条。只在这次运行里有效
@@ -185,7 +187,8 @@ M1（Windows 本地版）完成，第一个可日常使用的版本。
 - 设置窗口与 `config.toml`（热加载、保留注释）
 - 安装包（Velopack，按用户安装，卸载保留数据）
 
-[未发布]: https://github.com/FarL1/tessel/compare/v0.2.2...HEAD
+[未发布]: https://github.com/FarL1/tessel/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/FarL1/tessel/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/FarL1/tessel/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/FarL1/tessel/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/FarL1/tessel/compare/v0.1.4...v0.2.0
