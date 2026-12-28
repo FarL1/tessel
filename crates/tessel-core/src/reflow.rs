@@ -118,6 +118,8 @@ struct Line {
     lead: String,
     /// 行首多出来的、不算缩进的空格（见下面 Ink 的折行方式），算宽度时要算上
     pad: usize,
+    /// 消息标记已从正文移走，仍要保留消息之间的换行
+    starts_message: bool,
     body: String,
 }
 
@@ -140,6 +142,7 @@ pub fn reflow(text: &str, source: Source) -> Reflowed {
                 indent: width_ws(lead),
                 lead: lead.to_string(),
                 pad: 0,
+                starts_message: false,
                 body: body.to_string(),
             };
             // "⏺ 文字"：标记换成同样宽的空白，正文和下面的续行对齐
@@ -150,6 +153,7 @@ pub fn reflow(text: &str, source: Source) -> Reflowed {
             {
                 let text = rest.trim_start();
                 line.indent += 1 + (rest.len() - text.len());
+                line.starts_message = true;
                 line.body = text.to_string();
                 line.lead = " ".repeat(line.indent);
                 agent_like = true;
@@ -158,16 +162,17 @@ pub fn reflow(text: &str, source: Source) -> Reflowed {
         })
         .collect();
 
-    // 去掉公共缩进。第一行不算：选中时通常从文字开始拖，第一行的缩进本来就没复制进来
+    // 终端选区的首行可能没选到缩进。文档要算上首行，否则下一段的段首缩进会被当成公共缩进。
     let common = lines
         .iter()
-        .skip(1)
+        .skip(usize::from(source == Source::Terminal))
         .filter(|l| !l.body.is_empty())
         .map(|l| l.indent)
         .min()
         .or_else(|| lines.first().map(|l| l.indent))
         .unwrap_or(0);
-    if common >= 2 && lines.iter().skip(1).filter(|l| !l.body.is_empty()).count() >= 1 {
+    // 终端用半角空格缩进，中文段首的全角空格不算助手输出的特征。
+    if common >= 2 && lines.iter().skip(1).any(|l| l.lead.starts_with("  ")) {
         agent_like = true;
     }
     if common > 0 {
@@ -249,11 +254,15 @@ fn joinable(prev: &Line, cur: &Line, w: usize, source: Source) -> bool {
         return false;
     }
     // 新的一块：列表项、标题、引用、表格、边框、命令提示符……
-    if starts_block(&cur.body) {
+    if cur.starts_message || starts_block(&cur.body) {
         return false;
     }
-    // 上一行自成一行：标题、表格行、边框
-    if is_heading(&prev.body) || prev.body.starts_with('|') || is_frame(&prev.body) {
+    // 上一行自成一行：标题、代码块结束标记、表格行、边框
+    if is_heading(&prev.body)
+        || is_fence(&prev.body)
+        || prev.body.starts_with('|')
+        || is_frame(&prev.body)
+    {
         return false;
     }
     // 续行和上一行的正文对齐（列表项的续行缩进到列表符号之后）
@@ -523,6 +532,31 @@ Steps:
         // 普通命令的输出（没有 AI 助手的标记和统一缩进）不自动处理
         let ls = "-rw-r--r-- 1 user group 1234 Nov 30 10:00 file-one.txt\n-rw-r--r-- 1 user group 1234 Nov 30 10:00 file-two-longer.txt";
         assert_eq!(auto(ls, Source::Terminal), None);
+    }
+
+    #[test]
+    fn terminal_keeps_separate_agent_messages() {
+        let copied = "⏺ The first message fits on one line.\r\n⏺ A separate reply.";
+        assert_eq!(auto(copied, Source::Terminal), None);
+        assert_eq!(
+            fix(copied),
+            "The first message fits on one line.\nA separate reply."
+        );
+    }
+
+    #[test]
+    fn text_after_a_code_fence_stays_on_its_own_line() {
+        for source in [Source::Terminal, Source::Document] {
+            let copied = "  ```sh\n  echo hello\n  ```\n  https://example.com/some/long/path";
+            assert_eq!(auto(copied, source), None, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn pdf_keeps_indented_second_paragraph() {
+        let copied = "这是从一份中文文档中复制的第一段文字。\r\n　　第二段另起一行。";
+        assert_eq!(auto(copied, Source::Document), None);
+        assert_eq!(fix(copied), copied.replace("\r\n", "\n"));
     }
 
     #[test]

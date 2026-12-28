@@ -50,15 +50,15 @@ pub struct Notice {
     pub detail: SharedString,
     /// 颜色记录显示一个色块
     pub swatch: Option<Hsla>,
-    /// 右侧的按钮（例如"不排队"）
-    pub action: Option<NoticeAction>,
+    /// 同一条复制提示可以同时提供“还原”和“不排队”
+    actions: Vec<NoticeAction>,
 }
 
 /// 提示上的按钮：点击后执行 `run`，提示随即被新的提示替换或隐藏
 #[derive(Clone)]
-pub struct NoticeAction {
-    pub label: SharedString,
-    pub run: Rc<dyn Fn(&mut App)>,
+struct NoticeAction {
+    label: SharedString,
+    run: Rc<dyn Fn(&mut App)>,
 }
 
 impl Notice {
@@ -70,7 +70,7 @@ impl Notice {
             tag: None,
             detail: SharedString::default(),
             swatch: None,
-            action: None,
+            actions: Vec::new(),
         }
     }
 
@@ -79,7 +79,7 @@ impl Notice {
         label: impl Into<SharedString>,
         run: impl Fn(&mut App) + 'static,
     ) -> Self {
-        self.action = Some(NoticeAction {
+        self.actions.push(NoticeAction {
             label: label.into(),
             run: Rc::new(run),
         });
@@ -178,10 +178,10 @@ impl Toast {
     pub fn show(&mut self, notice: Notice, position: ToastPosition, cx: &mut Context<Self>) {
         self.generation += 1;
         self.leaving = false;
-        let hold = if notice.action.is_some() {
-            ACTION_HOLD
-        } else {
+        let hold = if notice.actions.is_empty() {
             HOLD
+        } else {
+            ACTION_HOLD
         };
         self.notice = Some(notice);
         self.position = position;
@@ -198,7 +198,7 @@ impl Toast {
                     .update(cx, |t, _| {
                         t.generation == generation
                             && t.hovered
-                            && t.notice.as_ref().is_some_and(|n| n.action.is_some())
+                            && t.notice.as_ref().is_some_and(|n| !n.actions.is_empty())
                     })
                     .unwrap_or(false);
                 if !wait {
@@ -305,6 +305,7 @@ impl Render for Toast {
                         .text_color(hsla(0., 0., 1., 1.)),
                 ),
         };
+        let actions = notice.actions.iter().cloned().enumerate();
         let pill = h_flex()
             .id("toast-pill")
             .on_hover(cx.listener(|t, hovered: &bool, _, _| t.hovered = *hovered))
@@ -312,7 +313,7 @@ impl Render for Toast {
             .max_w(px(WINDOW_W - 40.))
             .h(px(40.))
             .pl(px(8.))
-            .pr(px(16.))
+            .pr(px(if notice.actions.is_empty() { 16. } else { 7. }))
             .gap(px(10.))
             .rounded_full()
             .bg(bg)
@@ -328,7 +329,7 @@ impl Render for Toast {
                     .text_color(title_color)
                     .child(notice.title.clone()),
             )
-            .when(!notice.detail.is_empty(), |d| {
+            .when(!notice.detail.is_empty() && notice.actions.len() < 2, |d| {
                 d.child(div().flex_none().w(px(1.)).h(px(14.)).bg(border))
                     .child(
                         div()
@@ -355,31 +356,29 @@ impl Render for Toast {
                         .child(tag),
                 )
             })
-            .when_some(notice.action.clone(), |d, action| {
-                d.pr(px(7.)).child(
-                    div()
-                        .id("toast-action")
-                        .flex_none()
-                        .ml(px(2.))
-                        .px(px(10.))
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.accent_text)
-                        .bg(p.accent_soft)
-                        .hover(move |s| s.bg(p.accent).text_color(hsla(0., 0., 1., 1.)))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            // 回调会更新弹窗、再显示新提示（更新这个提示窗口）：放到这次事件处理之后
-                            let run = action.run.clone();
-                            cx.defer(move |cx| run(cx));
-                        })
-                        .child(action.label.clone()),
-                )
-            });
+            .children(actions.map(|(i, action)| {
+                div()
+                    .id(("toast-action", i))
+                    .flex_none()
+                    .ml(px(2.))
+                    .px(px(10.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.accent_text)
+                    .bg(p.accent_soft)
+                    .hover(move |s| s.bg(p.accent).text_color(hsla(0., 0., 1., 1.)))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        // 回调会更新弹窗、再显示新提示（更新这个提示窗口）：放到这次事件处理之后
+                        let run = action.run.clone();
+                        cx.defer(move |cx| run(cx));
+                    })
+                    .child(action.label)
+            }));
 
         // 进出场的移动方向：在屏幕上方时从上面滑进来
         let dir = if self.position.is_top() { -1. } else { 1. };
@@ -432,4 +431,18 @@ pub fn open(cx: &mut App) -> Option<Entity<Toast>> {
     .and_then(|handle| handle.entity(cx))
     .inspect_err(|err| crate::log_line(format!("[warn] 创建提示窗口失败：{err}")))
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IconName, Notice, Tone};
+
+    #[test]
+    fn queued_reflow_keeps_both_actions() {
+        let notice = Notice::new(Tone::Success, IconName::Check, "Line breaks fixed")
+            .action("Undo", |_| {})
+            .action("Unqueue", |_| {});
+        let labels: Vec<&str> = notice.actions.iter().map(|a| a.label.as_ref()).collect();
+        assert_eq!(labels, ["Undo", "Unqueue"]);
+    }
 }

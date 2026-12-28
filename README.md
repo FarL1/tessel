@@ -100,6 +100,8 @@ Tessel lives in the system tray. Press **`Alt+V`** in any app to open it.
 |---|---|
 | Just type | Search (separate several words with spaces) |
 | `↑` `↓` | Move the selection |
+| `Page Up` / `Page Down` | Move one page at a time and stop at the first or last item |
+| `Ctrl+F` | Select the search text so you can type a new query |
 | `Enter` | Paste into the previous window (with formatting) |
 | `Shift+Enter` | Paste as plain text |
 | `Ctrl+1` … `Ctrl+9` | Paste item 1–9 directly (add `Shift` for plain text) |
@@ -117,6 +119,9 @@ Tessel lives in the system tray. Press **`Alt+V`** in any app to open it.
 | `Ctrl+,` | Settings |
 | `Esc` | Close |
 
+Click `×` in the search field to clear the query and keep the current category. If a category has no matches, click “Search all categories” to keep the query and widen the search.
+When a match falls outside the start of the title, the second line shows an excerpt from the text or OCR results when available.
+
 Add filters to a search and combine them freely with keywords:
 
 | Filter | Meaning |
@@ -131,17 +136,27 @@ For example: `invoice app:outlook -draft`.
 
 **Paste queue**: to paste several pieces one after another (say, into a form), press `Ctrl+Q` on each of them in the popup
 (their position in the queue shows on the right). Then go to the target app: each press of **`Alt+Shift+V`** pastes the next one,
-and a hint on screen shows how many are left. A second after the last queued paste, the clipboard goes back to what it held before,
-so a plain `Ctrl+V` still pastes what you copied yourself (unless you copied something new in the meantime).
+and a hint shows how many are left. If you switch windows between rapid presses, Tessel stops and keeps the remaining items in the queue.
+It also keeps the current item if it can't read the item, write to the clipboard or send the paste keystrokes. Press the queue hotkey again in the intended window to continue.
 To collect as you go, turn on **queue mode** (`Ctrl+Shift+Q`, the queue button at the top of the popup, or the tray menu):
 everything you copy from then on joins the end of the queue by itself, until you turn it off.
 If you only meant to copy and paste something normally, click "Unqueue" on the hint that appears.
 To paste the whole queue in one go, open the action menu (`Ctrl+K`) and pick "Paste the whole queue at once" (one item per line),
 or paste it as a table row or column: Excel, WPS and Google Sheets put each item in its own cell, multi-line items stay in one cell,
 and long numbers such as ID numbers stay text. Images can't be merged, so they stay in the queue.
+One second after the last paste, including a merged paste, Tessel restores the previous clipboard content from history so you can use `Ctrl+V` as usual.
+It skips this step if you copied something new, the previous content wasn't recorded, or you only copied the merged result.
 
-**Snippets and templates**: save text you reuse (reply templates, signatures, addresses, commands) as snippets. Press `Ctrl+N` to create one, or pick "Save as snippet" in the `Ctrl+K` menu.
-Snippets are never cleaned up, live under the Snippets category, and their variables are filled in when you paste:
+**Snippets and templates**
+
+Open **Snippets** and click **New snippet**, or press `Ctrl+N` in the panel. To reuse text from history, select the item, press `Ctrl+K`, choose **Save as snippet**, then press `Ctrl+E` to edit. Snippets are never pruned automatically.
+
+- **Try a template**: start with Translate, Polish, Summarize or Daily log in a blank new snippet. Edit on the left and preview on the right. The `▏` marker shows where the cursor will land. Templates generate text locally and do not call an AI service.
+- **Insert a variable** by placing the cursor in the template and choosing **Insert variable** → **Date**. The editor keeps `{date}` and the preview shows the date. Tessel fills in the current date each time you paste. Selecting text first replaces that selection. Press `Esc` to close the menu.
+- **Find a snippet**: name it “Translate” and save with `Ctrl+S`. Copy some text, then press `Alt+V` in the destination app, type `/Translate`, review the result and press Enter. Type `/` alone to see saved snippets. The name doubles as the `F2` note and isn't pasted.
+- **Use a shortcut**: select a digit in the editor and save, then press `Ctrl+Alt+1` through `Ctrl+Alt+9` in the destination app. No shortcuts are assigned by default. Select the same digit again and save to unbind. Shortcuts respect copy-only mode and are local to this machine, not exported.
+
+Available variables:
 
 | Variable | Pastes as |
 |---|---|
@@ -149,7 +164,7 @@ Snippets are never cleaned up, live under the Snippets category, and their varia
 | `{time}` | 14:05 |
 | `{datetime}` | 2026-11-24 14:05 |
 | `{weekday}` | Tuesday |
-| `{clipboard}` | What you copied last |
+| `{clipboard}` | Most recent recorded text excluding snippets, images and files; empty if none |
 | `{cursor}` | Where the cursor ends up after pasting |
 
 For example, `Hi {cursor}, here is the report for {date}.` pastes with the cursor right after "Hi ". Only snippets are expanded; a `{date}` in ordinary history pastes as is.

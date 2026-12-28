@@ -28,13 +28,25 @@ const PRUNE_EVERY: u32 = 50;
 /// 默认最多保留的未收藏记录数
 pub const DEFAULT_KEEP: usize = 5_000;
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// v3 → v4：片段
 const MIGRATE_V4: &str = "ALTER TABLE clips ADD COLUMN snippet INTEGER NOT NULL DEFAULT 0;";
 
 /// v4 → v5：图片里识别出的文字（NULL = 还没识别，'' = 识别过但没有文字）
 const MIGRATE_V5: &str = "ALTER TABLE clips ADD COLUMN ocr TEXT;";
+
+/// v5 → v6：本机片段热键槽位，不写入片段本身。
+const MIGRATE_V6: &str = "
+CREATE TABLE IF NOT EXISTS snippet_slots (
+    slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 8),
+    uuid TEXT NOT NULL UNIQUE REFERENCES clips(uuid) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS clips_snippet_slot_au AFTER UPDATE OF snippet ON clips
+WHEN new.snippet = 0 BEGIN
+    DELETE FROM snippet_slots WHERE uuid = new.uuid;
+END;
+";
 
 /// v1 → v2：文本的富格式
 const MIGRATE_V2: &str =
@@ -217,6 +229,9 @@ impl Store {
                 // 索引内容加了识别出的文字（v3 加了备注和拼音），统一重建一次
                 rebuild_fts(&tx)?;
             }
+            if version < 6 {
+                tx.execute_batch(MIGRATE_V6)?;
+            }
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             tx.commit()?;
         }
@@ -340,6 +355,17 @@ impl Store {
         let snippet = existing.as_ref().is_some_and(|e| e.11);
         // 同一张图片再次复制：已经识别出的文字留着，不用重新识别
         let ocr = existing.as_ref().and_then(|e| e.12.clone());
+        // 重录会先删后插，外键会释放槽位；同一 UUID 的槽位在事务内恢复。
+        let slot: Option<i64> = if let Some(clip) = existing.as_ref().filter(|_| snippet) {
+            tx.query_row(
+                "SELECT slot FROM snippet_slots WHERE uuid = ?1",
+                [&clip.0],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
         let (uuid, created_at, use_count, pinned, source, img_file, img_w, img_h, img_bytes, rich) =
             match existing {
                 Some((
@@ -448,6 +474,12 @@ impl Store {
             ],
         )?;
         let seq = tx.last_insert_rowid();
+        if let Some(slot) = slot {
+            tx.execute(
+                "INSERT INTO snippet_slots (slot, uuid) VALUES (?1, ?2)",
+                params![slot, uuid],
+            )?;
+        }
         tx.commit()?;
 
         if is_new {
@@ -545,6 +577,42 @@ impl Store {
         Ok(())
     }
 
+    /// 读取本机的 9 个片段热键槽位，按 0-based 槽位编号返回 UUID。
+    pub fn snippet_slots(&self) -> Result<[Option<String>; 9]> {
+        let mut slots: [Option<String>; 9] = Default::default();
+        let mut stmt = self.conn.prepare("SELECT slot, uuid FROM snippet_slots")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let slot: i64 = row.get(0)?;
+            slots[slot as usize] = Some(row.get(1)?);
+        }
+        Ok(slots)
+    }
+
+    /// 为已有片段绑定 0-based 槽位（`None` 解绑）；不能覆盖其他片段。
+    pub fn set_snippet_slot(&mut self, uuid: &str, slot: Option<usize>) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.query_row(
+            "SELECT 1 FROM clips WHERE uuid = ?1 AND snippet <> 0",
+            [uuid],
+            |_| Ok(()),
+        )?;
+        if let Some(slot) = slot {
+            let slot = i64::try_from(slot)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            tx.execute(
+                "INSERT INTO snippet_slots (slot, uuid) VALUES (?1, ?2)
+                 ON CONFLICT(uuid) DO UPDATE SET slot = excluded.slot",
+                params![slot, uuid],
+            )?;
+        } else {
+            tx.execute("DELETE FROM snippet_slots WHERE uuid = ?1", [uuid])?;
+        }
+        tx.commit()
+    }
+
     /// 新建一条片段，返回它的 uuid；内容为空时返回 `None`。
     /// 和已有记录内容相同时，把那条标记为片段。
     pub fn create_snippet(&mut self, text: &str) -> Result<Option<String>> {
@@ -582,6 +650,18 @@ impl Store {
                 &format!("SELECT {COLUMNS} FROM clips c WHERE c.uuid = ?1"),
                 [uuid],
                 |r| self.row_to_clip(r),
+            )
+            .optional()
+    }
+
+    /// 模板 `{clipboard}` 使用的最近一条普通文本，排除指定记录和所有片段。
+    pub fn latest_template_text(&self, exclude_uuid: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT content FROM clips WHERE uuid <> ?1 AND snippet = 0 AND kind NOT IN (?2, ?3)
+                 ORDER BY seq DESC LIMIT 1",
+                params![exclude_uuid, Kind::Image.as_str(), Kind::File.as_str()],
+                |r| r.get(0),
             )
             .optional()
     }
@@ -1289,6 +1369,135 @@ mod tests {
     }
 
     #[test]
+    fn snippet_slots_validate_assignments() {
+        let mut store = temp_store("snippet-slot-assign");
+        let first = store.create_snippet("片段一").unwrap().unwrap();
+        let second = store.create_snippet("片段二").unwrap().unwrap();
+        let plain = store.record(text("普通记录", "x")).unwrap().unwrap();
+        let plain = store.uuid_at(plain).unwrap().unwrap();
+        let mut expected: [Option<String>; 9] = Default::default();
+        assert_eq!(store.snippet_slots().unwrap(), expected);
+
+        assert!(store.set_snippet_slot(&plain, Some(0)).is_err());
+        assert!(store.set_snippet_slot(&plain, None).is_err());
+        assert!(store.set_snippet_slot("missing", Some(0)).is_err());
+        store.set_snippet_slot(&first, Some(0)).unwrap();
+        store.set_snippet_slot(&first, Some(0)).unwrap();
+        store.set_snippet_slot(&second, Some(8)).unwrap();
+        assert!(store.set_snippet_slot(&first, Some(8)).is_err());
+        assert!(store.set_snippet_slot(&first, Some(9)).is_err());
+        expected[0] = Some(first.clone());
+        expected[8] = Some(second.clone());
+        assert_eq!(store.snippet_slots().unwrap(), expected);
+
+        store.set_snippet_slot(&second, None).unwrap();
+        store.set_snippet_slot(&second, None).unwrap();
+        store.set_snippet_slot(&first, Some(8)).unwrap();
+        expected[0] = None;
+        expected[8] = Some(first);
+        assert_eq!(store.snippet_slots().unwrap(), expected);
+    }
+
+    #[test]
+    fn snippet_slots_follow_clip_lifecycle() {
+        let mut store = temp_store("snippet-slot-lifecycle");
+        let kept = store.create_snippet("保留的片段").unwrap().unwrap();
+        store.set_snippet_slot(&kept, Some(0)).unwrap();
+        let seq = store.record(text("保留的片段", "x")).unwrap().unwrap();
+        assert_eq!(store.uuid_at(seq).unwrap().as_deref(), Some(kept.as_str()));
+        assert_eq!(store.clear_unpinned().unwrap(), 0);
+        assert_eq!(
+            store.snippet_slots().unwrap()[0].as_deref(),
+            Some(kept.as_str())
+        );
+
+        let deleted = store.create_snippet("删掉的片段").unwrap().unwrap();
+        store.set_snippet_slot(&deleted, Some(1)).unwrap();
+        store.delete(&deleted).unwrap();
+        assert_eq!(store.snippet_slots().unwrap()[1], None);
+
+        store.set_snippet(&kept, false).unwrap();
+        assert_eq!(store.snippet_slots().unwrap()[0], None);
+        store.set_snippet(&kept, true).unwrap();
+        assert_eq!(store.snippet_slots().unwrap()[0], None);
+        store.set_snippet_slot(&kept, Some(1)).unwrap();
+        store.set_snippet(&kept, false).unwrap();
+        assert_eq!(store.clear_unpinned().unwrap(), 1);
+        assert!(store.get(&kept).unwrap().is_none());
+        assert!(store.snippet_slots().unwrap().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn snippet_slots_migrate_v5_and_persist() {
+        let tmp = TempDir::new("snippet-slot-v5");
+        let uuid = {
+            let mut store = Store::open(&tmp.0).unwrap();
+            let uuid = store.create_snippet("旧库片段").unwrap().unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "DROP TRIGGER clips_snippet_slot_au;
+                     DROP TABLE snippet_slots;
+                     PRAGMA user_version = 5;",
+                )
+                .unwrap();
+            uuid
+        };
+        {
+            let mut store = Store::open(&tmp.0).unwrap();
+            assert!(store.get(&uuid).unwrap().unwrap().snippet);
+            assert!(store.snippet_slots().unwrap().iter().all(Option::is_none));
+            store.set_snippet_slot(&uuid, Some(8)).unwrap();
+        }
+        let store = Store::open(&tmp.0).unwrap();
+        let mut expected: [Option<String>; 9] = Default::default();
+        expected[8] = Some(uuid);
+        assert_eq!(store.snippet_slots().unwrap(), expected);
+    }
+
+    #[test]
+    fn latest_template_text_skips_newer_ineligible_records() {
+        let mut store = temp_store("latest-template-text");
+        let content = "正文".repeat(LIST_CONTENT_CHARS / 2 + 1);
+        let seq = store.record(text(&content, "x")).unwrap().unwrap();
+        let uuid = store.uuid_at(seq).unwrap().unwrap();
+        for i in 0..6 {
+            store
+                .create_snippet(&format!("片段 {i}: {{clipboard}}"))
+                .unwrap();
+        }
+        for payload in [
+            Payload::Files(vec!["test.txt".into()]),
+            Payload::Image {
+                png: vec![1, 2, 3],
+                width: 1,
+                height: 1,
+            },
+        ] {
+            store
+                .record(NewClip {
+                    payload,
+                    source: None,
+                    from_self: false,
+                    rich: RichFormats::default(),
+                })
+                .unwrap();
+        }
+        let seq = store.record(text("更新的正文", "x")).unwrap().unwrap();
+        let newer_uuid = store.uuid_at(seq).unwrap().unwrap();
+        assert_eq!(
+            store.latest_template_text(&uuid).unwrap().as_deref(),
+            Some("更新的正文")
+        );
+        assert_eq!(
+            store.latest_template_text(&newer_uuid).unwrap(),
+            Some(content)
+        );
+        store.delete(&uuid).unwrap();
+        assert_eq!(store.latest_template_text(&newer_uuid).unwrap(), None);
+    }
+
+    #[test]
     fn ocr_text_is_searchable() {
         let mut store = temp_store("ocr");
         let image = |png: Vec<u8>| NewClip {
@@ -1346,7 +1555,8 @@ mod tests {
             store
                 .conn
                 .execute_batch(
-                    "DROP TRIGGER clips_ai; DROP TRIGGER clips_ad; DROP TRIGGER clips_au;
+                    "DROP TRIGGER clips_snippet_slot_au; DROP TABLE snippet_slots;
+                     DROP TRIGGER clips_ai; DROP TRIGGER clips_ad; DROP TRIGGER clips_au;
                      ALTER TABLE clips DROP COLUMN ocr;
                      INSERT INTO clip_fts(clip_fts) VALUES ('delete-all');
                      INSERT INTO clip_fts(rowid, content) SELECT seq,

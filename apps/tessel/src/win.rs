@@ -374,8 +374,8 @@ pub fn center_on_cursor_monitor(raw: isize) {
 pub struct PasteReport {
     /// 目标窗口成为前台所花的时间
     pub focus_ms: f64,
-    /// 是否成功切回目标窗口
-    pub focused: bool,
+    /// 已切回目标窗口，并成功发送完整的粘贴按键序列。
+    pub sent: bool,
     pub target_title: String,
 }
 
@@ -387,7 +387,7 @@ pub fn restore_and_paste(target: isize) -> PasteReport {
     if !valid {
         return PasteReport {
             focus_ms: 0.0,
-            focused: false,
+            sent: false,
             target_title: title,
         };
     }
@@ -406,12 +406,9 @@ pub fn restore_and_paste(target: isize) -> PasteReport {
     }
     let focus_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    if focused {
-        send_ctrl_v();
-    }
     PasteReport {
         focus_ms,
-        focused,
+        sent: focused && send_ctrl_v(target),
         target_title: title,
     }
 }
@@ -471,7 +468,7 @@ pub fn local_time() -> tessel_core::template::LocalTime {
 ///   （打开开始菜单）、"单独按了 Shift"（输入法切换中英文）或 Alt+Shift（切换键盘布局）。
 ///
 /// SendInput 一批输入不会和用户的真实按键交错。
-pub fn send_paste_over_held_modifiers(cursor_back: usize) {
+pub fn send_paste_over_held_modifiers(target: isize, cursor_back: usize) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         KEYEVENTF_EXTENDEDKEY, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU,
         VK_RSHIFT,
@@ -516,17 +513,7 @@ pub fn send_paste_over_held_modifiers(cursor_back: usize) {
         let mask = VIRTUAL_KEY(0xE8);
         inputs.extend([key(mask, false), key(mask, true)]);
     }
-    if cfg!(debug_assertions) && std::env::var_os("TESSEL_TEST_NO_INPUT").is_some() {
-        crate::log_line(format!(
-            "[test] 跳过发送粘贴按键（按着的修饰键 {}，共 {} 个输入）",
-            held.len(),
-            inputs.len()
-        ));
-        return;
-    }
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    send_paste_inputs(target, &inputs)
 }
 
 /// 发送一个没有含义的按键（0xE8 未分配）。在按住 Alt / Win / Shift 的热键之后发一下，
@@ -540,21 +527,30 @@ pub fn send_mask_key() {
     }
 }
 
-pub fn send_ctrl_v() {
-    // 测试用（只在 debug 构建里有效）：不真的发按键，免得粘贴进正在用的窗口
-    if cfg!(debug_assertions) && std::env::var_os("TESSEL_TEST_NO_INPUT").is_some() {
-        crate::log_line("[test] 跳过发送 Ctrl+V".into());
-        return;
-    }
+fn send_ctrl_v(target: isize) -> bool {
     let inputs = [
         key(VK_CONTROL, false),
         key(VK_V, false),
         key(VK_V, true),
         key(VK_CONTROL, true),
     ];
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    send_paste_inputs(target, &inputs)
+}
+
+fn send_paste_inputs(target: isize, inputs: &[INPUT]) -> bool {
+    // 准备剪贴板和按键期间也可能切换窗口，发送前再核对一次。
+    if target == 0 || foreground() != target {
+        return false;
     }
+    if cfg!(debug_assertions) && std::env::var_os("TESSEL_TEST_NO_INPUT").is_some() {
+        crate::log_line(format!(
+            "[test] 跳过发送粘贴按键（共 {} 个输入）",
+            inputs.len()
+        ));
+        return true;
+    }
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
 }
 
 // ───────────────────────────── 复制提示浮层 ─────────────────────────────

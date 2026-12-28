@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use global_hotkey::hotkey::HotKey;
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -71,10 +71,10 @@ pub enum AppCommand {
     /// 托盘、再次启动：只显示（已经显示就保持）
     Show(Instant),
     /// 采集线程写入了新内容。`notify`：是用户自己复制的（不是 Tessel 写回的），要提示"已复制"；
-    /// `copied`：用户复制（或手动读取）的内容的位置编号，队列模式下排进粘贴队列
+    /// `copied`：用户复制（或手动读取）的记录 UUID。重复采集会改变位置编号，UUID 不变。
     ClipboardChanged {
         notify: bool,
-        copied: Option<i64>,
+        copied: Option<String>,
         /// 复制时自动修复了断行（记下的是修复后的；剪贴板里还是原文，由界面线程写回）
         reflowed: Option<ui::Reflowed>,
     },
@@ -82,8 +82,19 @@ pub enum AppCommand {
     CaptureClipboard,
     /// 托盘"队列模式"被点击（muda 已经切换了勾选状态）
     QueueModeToggled,
-    /// 粘贴队列热键：粘贴队列里的下一条（带上按下热键的时刻，用来记录延迟）
-    PasteNext(Instant),
+    /// 记录按下时的前台窗口，避免主线程处理时已经切到了其他窗口。
+    PasteNext {
+        pressed: Instant,
+        foreground: isize,
+    },
+    /// 最新的片段快捷键槽位，依次对应 Ctrl+Alt+1 到 Ctrl+Alt+9。
+    SnippetSlots([Option<String>; 9]),
+    #[doc(hidden)]
+    PasteSnippetHotkey {
+        id: u32,
+        uuid: String,
+        foreground: isize,
+    },
     /// 配置文件被修改
     ConfigChanged,
     ResetPosition,
@@ -115,6 +126,15 @@ pub enum AppCommand {
     PauseToggled,
     ClearHistory,
     Quit,
+}
+
+impl AppCommand {
+    fn paste_next() -> Self {
+        Self::PasteNext {
+            pressed: Instant::now(),
+            foreground: win::foreground(),
+        }
+    }
 }
 
 /// 数据目录：默认 %LOCALAPPDATA%\Tessel；可以用 TESSEL_DATA_DIR 指定（测试时用，避免混进真实历史）
@@ -402,11 +422,112 @@ struct HotkeySlot {
     suspended: Option<(HotKey, String)>,
 }
 
-/// 全局热键（唤起弹窗、粘贴队列）：按配置注册，配置变化时换绑
+struct SnippetBinding {
+    hotkey: HotKey,
+    uuid: String,
+}
+
+type SnippetBindings = [Option<SnippetBinding>; 9];
+
+#[derive(Default)]
+struct SnippetHotkeys {
+    desired: [Option<String>; 9],
+    active: Arc<RwLock<SnippetBindings>>,
+    last_id: u32,
+}
+
+impl SnippetHotkeys {
+    const KEYS: [Code; 9] = [
+        Code::Digit1,
+        Code::Digit2,
+        Code::Digit3,
+        Code::Digit4,
+        Code::Digit5,
+        Code::Digit6,
+        Code::Digit7,
+        Code::Digit8,
+        Code::Digit9,
+    ];
+
+    fn release(&mut self, manager: &GlobalHotKeyManager, index: usize) {
+        let old = self.active.write().unwrap()[index].take();
+        if let Some(old) = old {
+            let _ = manager.unregister(old.hotkey);
+        }
+    }
+
+    fn release_for(&mut self, manager: &GlobalHotKeyManager, hotkey: HotKey) {
+        if hotkey.mods == (Modifiers::CONTROL | Modifiers::ALT)
+            && let Some(index) = Self::KEYS.iter().position(|&key| key == hotkey.key)
+        {
+            self.release(manager, index);
+        }
+    }
+
+    fn sync(&mut self, manager: &GlobalHotKeyManager, main: [Option<HotKey>; 2]) -> Option<String> {
+        let mut warnings = Vec::new();
+        for (index, key) in Self::KEYS.into_iter().enumerate() {
+            if self.active.read().unwrap()[index]
+                .as_ref()
+                .map(|binding| binding.uuid.as_str())
+                == self.desired[index].as_deref()
+            {
+                continue;
+            }
+            self.release(manager, index);
+            let Some(uuid) = &self.desired[index] else {
+                continue;
+            };
+            let mut hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), key);
+            let number = index + 1;
+            let id = self.last_id.max(0x0fff) + 1;
+            if main.contains(&Some(hotkey)) {
+                warnings.push(trf!(
+                    "片段快捷键 Ctrl+Alt+{number} 与唤起或粘贴队列热键冲突",
+                    "Snippet hotkey Ctrl+Alt+{number} conflicts with the popup or paste queue hotkey"
+                ));
+            } else if id > 0xbfff {
+                warnings.push(trf!(
+                    "无法更新片段快捷键 Ctrl+Alt+{number}，请重启 Tessel",
+                    "Could not update snippet hotkey Ctrl+Alt+{number}; restart Tessel"
+                ));
+            } else {
+                // Windows 应用热键 ID 范围为 0..=0xbfff。避开普通键码且不复用，
+                // 防止旧 WM_HOTKEY 在注销、换人或恢复录制后被认作新的绑定。
+                hotkey.id = id;
+                if manager.register(hotkey).is_ok() {
+                    self.last_id = id;
+                    self.active.write().unwrap()[index] = Some(SnippetBinding {
+                        hotkey,
+                        uuid: uuid.clone(),
+                    });
+                } else {
+                    warnings.push(trf!(
+                        "无法注册片段快捷键 Ctrl+Alt+{number}，可能已被占用",
+                        "Could not register snippet hotkey Ctrl+Alt+{number}; it may already be in use"
+                    ));
+                }
+            }
+        }
+        (!warnings.is_empty()).then(|| warnings.join("；"))
+    }
+
+    fn is_current(&self, id: u32, uuid: &str) -> bool {
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|binding| binding.hotkey.id() == id && binding.uuid == uuid)
+    }
+}
+
+/// 全局热键（唤起弹窗、粘贴队列、片段）：在主线程注册和换绑。
 struct Hotkeys {
     manager: GlobalHotKeyManager,
     popup: HotkeySlot,
     queue: HotkeySlot,
+    snippets: SnippetHotkeys,
     /// 设置窗口正在录制新热键：期间不注册任何热键
     recording: bool,
 }
@@ -424,6 +545,15 @@ impl Hotkeys {
             HotkeyRole::Popup => &mut self.popup,
             HotkeyRole::Queue => &mut self.queue,
         }
+    }
+
+    fn sync_snippets(&mut self) -> Option<String> {
+        if self.recording {
+            return None;
+        }
+        let main =
+            HotkeyRole::ALL.map(|role| self.slot(role).current.as_ref().map(|(key, _)| *key));
+        self.snippets.sync(&self.manager, main)
     }
 
     /// 实际生效的热键（录制期间返回录制前的那个）
@@ -448,6 +578,9 @@ impl Hotkeys {
             if let Some((hotkey, _)) = self.slot(role).suspended {
                 let _ = self.manager.unregister(hotkey);
             }
+        }
+        for index in 0..SnippetHotkeys::KEYS.len() {
+            self.snippets.release(&self.manager, index);
         }
     }
 
@@ -514,6 +647,8 @@ impl Hotkeys {
         {
             return Ok(());
         }
+        // 唤起和队列热键优先；空出的片段槽位在主热键更新后统一恢复。
+        self.snippets.release_for(&self.manager, hotkey);
         // 先注册新的，成功后再注销旧的：新热键被占用时旧热键继续可用
         self.manager.register(hotkey).map_err(|_| {
             trf!(
@@ -722,8 +857,9 @@ fn main() {
                     }
                     match store.record(clip) {
                         Ok(Some(seq)) => {
-                            if let Ok(Some(uuid)) = store.uuid_at(seq) {
-                                remember(uuid);
+                            let uuid = store.uuid_at(seq).ok().flatten();
+                            if let Some(id) = &uuid {
+                                remember(id.clone());
                             }
                             let why = match trigger {
                                 Trigger::Copied => "",
@@ -735,7 +871,7 @@ fn main() {
                             ));
                             // 只有刚复制的才提示"已复制"；Tessel 自己写回的、启动前就有的不进队列
                             let notify = trigger == Trigger::Copied && !from_self;
-                            let copied = (trigger != Trigger::Startup && !from_self).then_some(seq);
+                            let copied = uuid.filter(|_| trigger != Trigger::Startup && !from_self);
                             let _ = tx.try_send(AppCommand::ClipboardChanged {
                                 notify,
                                 copied,
@@ -783,7 +919,7 @@ fn main() {
         let paste_tx = tx.clone();
         std::thread::spawn(move || {
             while paste_next.wait() {
-                let _ = paste_tx.try_send(AppCommand::PasteNext(Instant::now()));
+                let _ = paste_tx.try_send(AppCommand::paste_next());
             }
         });
         let show_tx = tx.clone();
@@ -813,6 +949,7 @@ fn main() {
                 manager: GlobalHotKeyManager::new().expect("hotkey manager"),
                 popup: HotkeySlot::default(),
                 queue: HotkeySlot::default(),
+                snippets: SnippetHotkeys::default(),
                 recording: false,
             };
             let mut startup_error = config_error;
@@ -823,6 +960,7 @@ fn main() {
             let hotkey_tx = tx.clone();
             let popup_id = hotkeys.popup.active_id.clone();
             let queue_id = hotkeys.queue.active_id.clone();
+            let snippet_bindings = hotkeys.snippets.active.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
                 debug_log(format!("[hotkey] 回调 state={:?}", event.state));
                 if event.state != HotKeyState::Pressed {
@@ -832,8 +970,28 @@ fn main() {
                     let _ = hotkey_tx.try_send(AppCommand::Toggle(Instant::now()));
                 } else if event.id == queue_id.load(Ordering::Relaxed) {
                     // 尽快发一个占位键：用户松开 Alt / Shift 时不会激活菜单栏、切换输入法中英文
+                    let request = AppCommand::paste_next();
                     win::send_mask_key();
-                    let _ = hotkey_tx.try_send(AppCommand::PasteNext(Instant::now()));
+                    let _ = hotkey_tx.try_send(request);
+                } else {
+                    let Ok(bindings) = snippet_bindings.read() else {
+                        return;
+                    };
+                    let Some(binding) = bindings
+                        .iter()
+                        .flatten()
+                        .find(|binding| binding.hotkey.id() == event.id)
+                    else {
+                        return;
+                    };
+                    let request = AppCommand::PasteSnippetHotkey {
+                        id: event.id,
+                        uuid: binding.uuid.clone(),
+                        foreground: win::foreground(),
+                    };
+                    drop(bindings);
+                    win::send_mask_key();
+                    let _ = hotkey_tx.try_send(request);
                 }
             }));
 
@@ -970,6 +1128,24 @@ fn main() {
                             cx.update(|cx| cx.quit());
                             break;
                         }
+                        AppCommand::SnippetSlots(slots) => {
+                            hotkeys.snippets.desired = slots;
+                            if let Some(message) = hotkeys.sync_snippets() {
+                                popup.update(cx, |p, cx| p.snippet_hotkey_warning(message, cx));
+                            }
+                        }
+                        AppCommand::PasteSnippetHotkey {
+                            id,
+                            uuid,
+                            foreground,
+                        } => {
+                            // 请求在通道里等待时，槽位可能已经换人、清除或暂停。
+                            if hotkeys.snippets.is_current(id, &uuid) {
+                                popup.update(cx, |p, cx| {
+                                    p.paste_snippet_hotkey(&uuid, foreground, cx)
+                                });
+                            }
+                        }
                         AppCommand::ConfigChanged => {
                             // 文件本身有错才整体拒绝；热键注册失败（被占用）只是警告，其余设置照常生效
                             let result = Config::load_or_create(&dir);
@@ -989,6 +1165,11 @@ fn main() {
                                     }
                                 }
                                 Err(err) => log_line(format!("[config] {err}")),
+                            }
+                            if result.is_ok()
+                                && let Some(message) = hotkeys.sync_snippets()
+                            {
+                                popup.update(cx, |p, cx| p.snippet_hotkey_warning(message, cx));
                             }
                             update_tray_hotkey(
                                 tray.as_ref(),
@@ -1222,6 +1403,9 @@ fn main() {
                                     });
                                 }
                             }
+                            if let Some(message) = hotkeys.sync_snippets() {
+                                popup.update(cx, |p, cx| p.snippet_hotkey_warning(message, cx));
+                            }
                             update_tray_hotkey(
                                 tray.as_ref(),
                                 tray_items.as_ref(),
@@ -1270,7 +1454,9 @@ fn main() {
                                         copied,
                                         reflowed,
                                     } => this.on_clipboard_changed(notify, copied, reflowed, cx),
-                                    AppCommand::PasteNext(t0) => this.paste_next(t0, cx),
+                                    AppCommand::PasteNext { pressed, foreground } => {
+                                        this.paste_next(pressed, foreground, cx)
+                                    }
                                     AppCommand::ResetPosition => this.reset_position(),
                                     _ => {}
                                 });

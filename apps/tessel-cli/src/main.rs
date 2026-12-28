@@ -399,13 +399,9 @@ fn expanded_text(store: &Store, clip: &Clip) -> String {
         return clip.content.clone();
     }
     let clipboard = store
-        .search("", Filter::All, 5)
+        .latest_template_text(&clip.uuid)
         .ok()
-        .into_iter()
         .flatten()
-        .find(|c| c.uuid != clip.uuid && !matches!(c.kind, Kind::Image | Kind::File))
-        .and_then(|c| store.get(&c.uuid).ok().flatten())
-        .map(|c| c.content)
         .unwrap_or_default();
     template::expand(
         &clip.content,

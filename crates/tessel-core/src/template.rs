@@ -108,22 +108,53 @@ fn is_known(name: &str) -> bool {
     value(name, &probe).is_some() || CURSOR.contains(&format!("{{{name}}}").as_str())
 }
 
+/// 编辑时只生成可见的前缀，避免重复的剪贴板变量放大长文本。竖线仅标示首个光标。
+pub fn preview(text: &str, ctx: &Context, limit: usize) -> String {
+    let clipboard: String = ctx
+        .clipboard
+        .chars()
+        .take(limit.saturating_mul(2).saturating_add(1))
+        .collect();
+    let ctx = Context {
+        now: ctx.now,
+        clipboard: &clipboard,
+    };
+    let mut out = render(text, &ctx, Some(limit)).text;
+    if let Some((end, _)) = out.char_indices().nth(limit) {
+        out.truncate(end);
+        out.push('…');
+    }
+    out
+}
 /// 展开变量
 pub fn expand(text: &str, ctx: &Context) -> Expanded {
+    render(text, ctx, None)
+}
+
+fn render(text: &str, ctx: &Context, preview_limit: Option<usize>) -> Expanded {
     let text = text.replace("\r\n", "\n");
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(8192));
     let mut cursor_at: Option<usize> = None;
     let mut last = 0;
-    for range in variables(&text).collect::<Vec<_>>() {
+    for range in variables(&text) {
         out.push_str(&text[last..range.start]);
         let token = &text[range.clone()];
         if CURSOR.contains(&token) {
             // 只认第一个光标位置，其余的去掉
+            if preview_limit.is_some() && cursor_at.is_none() {
+                out.push('▏');
+            }
             cursor_at.get_or_insert(out.len());
         } else if let Some(v) = value(&token[1..token.len() - 1], ctx) {
             out.push_str(&v);
         }
         last = range.end;
+        if preview_limit.is_some_and(|limit| out.len() > limit.saturating_mul(4)) {
+            return Expanded {
+                text: out,
+                cursor_back: 0,
+            };
+        }
     }
     out.push_str(&text[last..]);
     let cursor_back = cursor_at.map_or(0, |at| out[at..].chars().count());
@@ -151,6 +182,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preview_marks_only_first_cursor_and_keeps_clipboard_literal() {
+        let context = Context {
+            clipboard: "📋{date}\r\n",
+            ..ctx()
+        };
+        let text = "中{光标}{date}\r\n{clipboard}{cursor}尾";
+        assert_eq!(preview(text, &context, 80), "中▏2026-11-04\n📋{date}\n尾");
+        assert_eq!(
+            preview(text, &context, 80).replace('▏', ""),
+            expand(text, &context).text
+        );
+        assert_eq!(preview(&"{clipboard}".repeat(100), &context, 2), "📋{…");
+    }
     #[test]
     fn expands_known_variables() {
         let e = expand("日期 {date} {时间}，{weekday}。{datetime}", &ctx());

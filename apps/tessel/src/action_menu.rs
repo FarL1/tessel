@@ -111,7 +111,6 @@ pub enum MenuAction {
     Edit,
     EditNote,
     ToggleSnippet,
-    NewSnippet,
     ToggleQueue,
     ClearQueue,
     /// 整个粘贴队列合并成一次粘贴
@@ -445,16 +444,6 @@ impl ActionMenu {
             );
         }
         entries.push(
-            Entry::new(
-                A::NewSnippet,
-                tr("新建片段", "New snippet"),
-                IconName::SquarePlus,
-                Group::Manage,
-            )
-            .keys(&["Ctrl", "N"])
-            .keywords("new snippet template 新建 片段 模板"),
-        );
-        entries.push(
             match queued {
                 Some(i) => Entry::new(
                     A::ToggleQueue,
@@ -707,7 +696,7 @@ impl ActionMenu {
                     .bg(p.search_bg)
                     .border_1()
                     .border_color(p.search_border)
-                    .child(Input::new(search).appearance(false).small()),
+                    .child(Input::new(search).appearance(false).cleanable(true).small()),
             )
             .child(
                 div()

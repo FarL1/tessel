@@ -26,11 +26,15 @@ use crate::toast::{self, Notice, Toast, Tone};
 use crate::{AppCommand, debug_log, log_line, qr, win};
 use tessel_core::combine::{self, Layout};
 
+mod snippets;
 actions!(
     clip_popup,
     [
         SelectPrev,
         SelectNext,
+        PageUp,
+        PageDown,
+        FocusSearch,
         NextFilter,
         PrevFilter,
         Dismiss,
@@ -90,16 +94,101 @@ struct PendingRestore {
     original: String,
     /// 最后一次粘贴写入剪贴板后的序号：之后序号变了，说明用户又复制了别的，不再恢复
     written: u32,
-    /// 最后一次粘贴的记录（和原来的是同一条时不用恢复）
-    last: String,
+    /// 合并、展开变量等操作改变了写入内容，即使原来就是队首也要恢复。
+    changed: bool,
 }
+
+impl PendingRestore {
+    fn original_for(
+        pending: Option<&Self>,
+        recorded: Option<&(u32, String)>,
+        sequence: u32,
+    ) -> Option<String> {
+        // 连粘时采集线程可能已经记录了上一条队列内容，优先保留第一次粘贴前的那份。
+        if let Some(previous) = pending.filter(|r| r.written == sequence) {
+            return Some(previous.original.clone());
+        }
+        recorded
+            .filter(|(seq, _)| *seq == sequence)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// 只有原样写入单条记录时，才能按 UUID 判断是否需要恢复。
+    fn after_paste(original: String, written: u32, unmodified: Option<&str>) -> Self {
+        Self {
+            changed: unmodified != Some(original.as_str()),
+            original,
+            written,
+        }
+    }
+}
+
+/// 一个计时器依次处理同一窗口的连按。切到新窗口再按时，放弃旧窗口未执行的次数。
+#[derive(Default)]
+struct QueueRequests {
+    target: Option<isize>,
+    pending: usize,
+}
+
+impl QueueRequests {
+    /// 首次按下立即粘贴，后续按键等计时器触发。
+    fn start_or_defer(&mut self, target: isize) -> bool {
+        let Some(previous) = self.target.replace(target) else {
+            return true;
+        };
+        if previous != target {
+            self.pending = 0;
+        }
+        self.pending += 1;
+        false
+    }
+
+    fn take_next(&mut self) -> Option<isize> {
+        if self.pending == 0 {
+            self.target = None;
+            return None;
+        }
+        self.pending -= 1;
+        self.target
+    }
+
+    fn cancel(&mut self) {
+        // 保留正在计时的状态，下一次 tick 会释放它，避免出现两个计时器。
+        self.pending = 0;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Failed,
+    Copied,
+    Pasted,
+}
+
+// 取消排队或粘贴后，队尾未必是上次复制的内容。
+fn enqueue_copy(queue: &mut VecDeque<String>, last_copy: &mut Option<String>, uuid: String) {
+    if last_copy.as_ref() != Some(&uuid) || queue.back() != Some(&uuid) {
+        queue.push_back(uuid.clone());
+        *last_copy = Some(uuid);
+    }
+}
+
 /// 搜索框外面包的一层，键位上下文是 `ClipPopup > ClipSearch > Input`
 const SEARCH_CONTEXT: &str = "ClipSearch";
 
+fn page_target(current: usize, len: usize, height: Pixels, down: bool) -> usize {
+    let rows = ((height / design::ROW_HEIGHT) as usize).max(1);
+    if down {
+        (current + rows).min(len.saturating_sub(1))
+    } else {
+        current.saturating_sub(rows)
+    }
+}
+
 fn search_placeholder() -> &'static str {
     tr(
-        "搜索剪贴板历史…   支持 app:微信  type:链接  -排除",
-        "Search clipboard history…   try app:chrome  type:link  -exclude",
+        "搜索历史…   输入 / 查找片段，Ctrl+N 新建",
+        "Search history…   / for snippets, Ctrl+N to create",
     )
 }
 
@@ -161,6 +250,12 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-t", ToggleKeepOnTop, c),
         ]);
     }
+    bindings.extend([
+        KeyBinding::new("pageup", PageUp, Some("ClipSearch > Input")),
+        KeyBinding::new("pagedown", PageDown, Some("ClipSearch > Input")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("ClipSearch > Input")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some(CONTEXT)),
+    ]);
     // 编辑框里：Enter 是换行，Esc 只退出编辑（不关闭弹窗）
     for ctx in ["NoteEditor > Input", NOTE_CONTEXT] {
         let c = Some(ctx);
@@ -230,9 +325,8 @@ pub struct Popup {
     saved_size: Option<(f32, f32)>,
     /// 粘贴队列（记录的 uuid），每按一次队列热键粘贴最前面的一条
     queue: VecDeque<String>,
-    /// 还没处理的队列热键次数（等用户松开修饰键期间又按了几次）
-    queue_requests: usize,
-    queue_busy: bool,
+    last_auto_copy: Option<String>,
+    queue_requests: QueueRequests,
     /// 队列模式：之后用户复制的内容自动排到粘贴队列末尾。只在这次运行里有效
     queue_mode: bool,
     /// 队列模式在界面里切换时通知托盘
@@ -246,6 +340,9 @@ pub struct Popup {
     /// 正在编辑的记录
     editing: Option<String>,
     editor: Entity<TextareaState>,
+    snippet_name: Entity<InputState>,
+    snippet_draft: Option<snippets::Draft>,
+    snippet_slots: [Option<String>; 9],
     /// 正在写备注的记录（F2）
     note_for: Option<String>,
     /// 正在显示的二维码
@@ -269,9 +366,16 @@ impl Popup {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder()));
         let menu_search = cx.new(|cx| InputState::new(window, cx).placeholder(menu_placeholder()));
         let editor = cx.new(|cx| TextareaState::new(window, cx));
+        let snippet_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder(snippets::name_hint()));
         let note_input = cx.new(|cx| InputState::new(window, cx).placeholder(note_placeholder()));
 
         let subscriptions = vec![
+            cx.subscribe_in(&editor, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) && this.snippet_draft.is_some() {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&menu_search, window, |this, state, event, _window, cx| {
                 if let InputEvent::Change = event
                     && let Some(menu) = &mut this.menu
@@ -283,10 +387,10 @@ impl Popup {
             cx.subscribe_in(&search, window, |this, state, event, _window, cx| {
                 if let InputEvent::Change = event {
                     this.query = state.read(cx).value().to_string();
-                    this.highlight = Query::parse(&this.query).highlight();
-                    this.selected = 0;
-                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    this.refresh(cx);
+                    this.highlight =
+                        Query::parse(snippets::phrase(&this.query).unwrap_or(&this.query))
+                            .highlight();
+                    this.restart_search(cx);
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -363,8 +467,8 @@ impl Popup {
             size_file: None,
             saved_size: None,
             queue: VecDeque::new(),
-            queue_requests: 0,
-            queue_busy: false,
+            last_auto_copy: None,
+            queue_requests: QueueRequests::default(),
             queue_mode: false,
             queue_mode_hook: None,
             clipboard_now: ClipboardNow::default(),
@@ -372,6 +476,9 @@ impl Popup {
             restore_generation: 0,
             editing: None,
             editor,
+            snippet_name,
+            snippet_draft: None,
+            snippet_slots: Default::default(),
             note_for: None,
             qr: None,
             note_input,
@@ -413,6 +520,7 @@ impl Popup {
             (&self.search, search_placeholder()),
             (&self.menu_search, menu_placeholder()),
             (&self.note_input, note_placeholder()),
+            (&self.snippet_name, snippets::name_hint()),
         ] {
             input.update(cx, |state, cx| state.set_placeholder(text, window, cx));
         }
@@ -424,7 +532,7 @@ impl Popup {
         cx.notify();
     }
 
-    /// 在底部状态栏显示一条提示（下次唤起时清除）
+    /// 切换分类、重新搜索或下次唤起时清除底栏提示
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
         self.status = Some(status.into());
         cx.notify();
@@ -469,19 +577,45 @@ impl Popup {
         Filter::ALL[self.filter_ix]
     }
 
-    /// 按当前搜索词和分类重新查询
+    // 分类总数只随历史变化，输入关键词和切换分类时不必重新统计。
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.sync_snippet_slots();
+        if let Ok(counts) = self.store.counts() {
+            self.counts = counts;
+        }
+        self.load_results(cx);
+    }
+
+    fn restart_search(&mut self, cx: &mut Context<Self>) {
+        self.status = None;
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.load_results(cx);
+    }
+
+    fn load_results(&mut self, cx: &mut Context<Self>) {
         let t0 = Instant::now();
-        match self.store.search(&self.query, self.filter(), RESULT_LIMIT) {
-            Ok(items) => {
+        let phrase = snippets::phrase(&self.query);
+        let (query, filter) = match phrase {
+            Some(name) => (name, Filter::Snippets),
+            None => (self.query.as_str(), self.filter()),
+        };
+        match self.store.search(query, filter, RESULT_LIMIT) {
+            Ok(mut items) => {
+                if let Some(name) = phrase.filter(|s| !s.is_empty()) {
+                    // 精确名称优先，其余项保持原有时间顺序。
+                    items.sort_by_key(|clip| {
+                        !clip
+                            .note
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    });
+                }
                 self.items = items;
                 // 记录可能被重新采集过（uuid 不变，但使用次数、时间、富格式会变）
                 self.preview = None;
             }
             Err(err) => log_line(format!("[store] 搜索失败：{err}")),
-        }
-        if let Ok(counts) = self.store.counts() {
-            self.counts = counts;
         }
         if self.selected >= self.items.len() {
             self.selected = self.items.len().saturating_sub(1);
@@ -494,6 +628,33 @@ impl Popup {
             t0.elapsed().as_secs_f64() * 1000.0
         ));
         cx.notify();
+    }
+
+    fn select_uuid(&mut self, uuid: &str) -> bool {
+        let Some(pos) = self.items.iter().position(|clip| clip.uuid == uuid) else {
+            return false;
+        };
+        if pos != self.selected {
+            self.selected = pos;
+            self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+        }
+        true
+    }
+
+    fn refresh_after_capture(&mut self, cx: &mut Context<Self>) {
+        // 默认停在列表顶部时跟随最新一条，搜索、浏览旧记录或操作菜单时跟随原记录。
+        let follow_latest =
+            self.selected == 0 && self.query.is_empty() && !self.busy() && self.menu.is_none();
+        let selected = self
+            .items
+            .get(self.selected)
+            .filter(|_| !follow_latest)
+            .map(|c| c.uuid.clone());
+        self.refresh(cx);
+        self.update_snippet_preview();
+        if let Some(uuid) = selected {
+            self.select_uuid(&uuid);
+        }
     }
 
     pub fn set_toast(&mut self, toast: Entity<Toast>) {
@@ -562,12 +723,12 @@ impl Popup {
     }
 
     /// 采集线程写入了新内容。`notify`：用户自己复制的（不是 Tessel 写回的），提示"已复制"；
-    /// `copied`：用户复制（或手动读取）的那条的位置编号，队列模式下排到粘贴队列末尾；
+    /// `copied`：用户复制（或手动读取）的记录 UUID，队列模式下排到粘贴队列末尾；
     /// `reflowed`：复制时自动修复了断行，把修复后的写回剪贴板
     pub fn on_clipboard_changed(
         &mut self,
         notify: bool,
-        copied: Option<i64>,
+        copied: Option<String>,
         reflowed: Option<Reflowed>,
         cx: &mut Context<Self>,
     ) {
@@ -586,13 +747,9 @@ impl Popup {
         });
         let mut queued = None;
         if self.queue_mode
-            && let Some(seq) = copied
-            && let Ok(Some(uuid)) = self.store.uuid_at(seq)
+            && let Some(uuid) = &copied
         {
-            // 连续两次复制同样的内容只排一次
-            if self.queue.back() != Some(&uuid) {
-                self.queue.push_back(uuid);
-            }
+            enqueue_copy(&mut self.queue, &mut self.last_auto_copy, uuid.clone());
             queued = Some(self.queue.len());
             debug_log(format!(
                 "[queue] 队列模式：已排队，共 {} 条",
@@ -600,17 +757,7 @@ impl Popup {
             ));
         }
         if self.visible {
-            self.refresh(cx);
-            if reflowed.is_some() {
-                self.status = Some(
-                    tr(
-                        "刚复制的文字已修复断行（Ctrl+K 里没有原文时，可在历史里找回）",
-                        "Line breaks fixed in what you just copied",
-                    )
-                    .into(),
-                );
-                cx.notify();
-            }
+            self.refresh_after_capture(cx);
             if let Some(n) = queued {
                 self.status = Some(
                     trf!(
@@ -621,28 +768,38 @@ impl Popup {
                 );
                 cx.notify();
             }
-            return;
+            if reflowed.is_none() {
+                return;
+            }
         }
         // 修复了断行时总是提示一下（剪贴板里的文字被改过了，要让用户知道、能还原）
         if notify
             && (self.config.copy_toast || reflowed.is_some())
-            && let Ok(latest) = self.store.search("", Filter::All, 1)
-            && let Some(clip) = latest.first()
+            && let Some(uuid) = copied
+            && let Ok(Some(clip)) = self.store.get(&uuid)
         {
-            let mut notice = Notice::copied(clip);
+            let mut notice = Notice::copied(&clip);
             if let Some(r) = reflowed {
-                notice.title = tr("已复制，已修复断行", "Copied, line breaks fixed").into();
+                notice.title = if queued.is_some() {
+                    tr("已修复断行", "Line breaks fixed")
+                } else {
+                    tr("已复制，已修复断行", "Copied, line breaks fixed")
+                }
+                .into();
                 let popup = cx.entity().downgrade();
+                let queued_uuid = queued.map(|_| uuid.clone());
                 notice = notice.action(tr("还原", "Undo"), move |cx| {
-                    let _ = popup.update(cx, |this, cx| this.undo_reflow(&r, cx));
+                    let _ = popup.update(cx, |this, cx| {
+                        this.undo_reflow(&r, queued_uuid.as_deref(), cx)
+                    });
                 });
+            } else if queued.is_some() {
+                notice.title = tr("已复制，已排队", "Copied and queued").into();
             }
             if let Some(n) = queued {
-                notice.title = tr("已复制，已排队", "Copied and queued").into();
                 notice.tag = Some(trf!("队列第 {n} 条", "queue #{n}").into());
                 // 只是想普通地复制粘贴一下：一键从队列里拿掉
                 let popup = cx.entity().downgrade();
-                let uuid = clip.uuid.clone();
                 notice = notice.action(tr("不排队", "Unqueue"), move |cx| {
                     let _ = popup.update(cx, |this, cx| this.unqueue_copied(&uuid, cx));
                 });
@@ -652,18 +809,32 @@ impl Popup {
     }
 
     /// 提示上的"还原"：把复制的原文放回剪贴板，原文也记进历史（带上来源应用）
-    fn undo_reflow(&mut self, r: &Reflowed, cx: &mut Context<Self>) {
+    fn undo_reflow(&mut self, r: &Reflowed, queued: Option<&str>, cx: &mut Context<Self>) {
         let original = r.original.as_str();
-        if let Err(err) = self.store.record(tessel_core::NewClip {
+        let recorded = self.store.record(tessel_core::NewClip {
             payload: tessel_core::Payload::Text(r.original.clone()),
             rich: Default::default(),
             source: r.source.clone(),
             from_self: false,
-        }) {
+        });
+        let recorded = recorded.and_then(|seq| match seq {
+            Some(seq) if queued.is_some() => self.store.uuid_at(seq),
+            _ => Ok(None),
+        });
+        if let Err(err) = &recorded {
             log_line(format!("[reflow] 记录原文失败：{err}"));
         }
         let notice = match self.write_text(original) {
             Ok(()) => {
+                // 只替换刚才排队的那条，保留队列里此前相同的文字。
+                if let (Some(fixed), Ok(Some(id))) = (queued, recorded)
+                    && let Some(tail) = self.queue.back_mut()
+                    && tail == fixed
+                {
+                    self.last_auto_copy = Some(id.clone());
+                    *tail = id;
+                    cx.notify();
+                }
                 log_line("[reflow] 提示上点了还原".into());
                 Notice::new(
                     Tone::Info,
@@ -712,15 +883,19 @@ impl Popup {
         self.clipboard_now = now;
     }
 
-    /// 剪贴板里现在是历史里的哪一条；剪贴板在那之后又变过（还没记下来、暂停记录、
-    /// 来自忽略的应用等）时返回 `None`
-    fn clipboard_record(&self) -> Option<String> {
-        let (sequence, uuid) = self.clipboard_now.lock().ok()?.clone()?;
-        (sequence == tessel_clipboard::sequence_number()).then_some(uuid)
+    /// 根据写入前的剪贴板序号选择恢复来源，未采集或带隐私标记的内容不能恢复。
+    fn queue_original(&self) -> Option<String> {
+        let recorded = self.clipboard_now.lock().ok();
+        PendingRestore::original_for(
+            self.restore.as_ref(),
+            recorded.as_deref().and_then(Option::as_ref),
+            tessel_clipboard::sequence_number(),
+        )
     }
 
     /// 粘贴队列粘完一会儿后把剪贴板恢复成原来的内容（连续粘贴时等最后一次）
-    fn schedule_restore(&mut self, cx: &mut Context<Self>) {
+    fn schedule_restore(&mut self, pending: PendingRestore, cx: &mut Context<Self>) {
+        self.restore = Some(pending);
         self.restore_generation += 1;
         let generation = self.restore_generation;
         cx.spawn(async move |this, cx| {
@@ -738,7 +913,7 @@ impl Popup {
         let Some(pending) = self.restore.take() else {
             return;
         };
-        if pending.original == pending.last {
+        if !pending.changed {
             return;
         }
         // 粘贴之后用户又复制了别的：那才是用户现在想要的，不覆盖
@@ -812,7 +987,7 @@ impl Popup {
             ),
         };
         if self.visible {
-            self.refresh(cx);
+            self.refresh_after_capture(cx);
             self.status = Some(notice.title.clone());
             cx.notify();
         } else {
@@ -828,6 +1003,7 @@ impl Popup {
     /// 开关队列模式（托盘、Ctrl+Shift+Q、标题栏按钮）
     pub fn set_queue_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         self.queue_mode = on;
+        self.last_auto_copy = None;
         if let Some(hook) = &self.queue_mode_hook {
             hook(on);
         }
@@ -941,6 +1117,7 @@ impl Popup {
         self.visible = true;
         self.menu = None;
         self.editing = None;
+        self.snippet_draft = None;
         self.note_for = None;
         self.selected = 0;
         self.filter_ix = 0;
@@ -1005,6 +1182,7 @@ impl Popup {
         self.menu = None;
         // 没保存的修改直接丢弃（点到外面、按热键关闭时）
         self.editing = None;
+        self.snippet_draft = None;
         self.note_for = None;
         self.qr = None;
         win::hide(self.hwnd);
@@ -1098,20 +1276,28 @@ impl Popup {
 
     /// 片段带变量时，展开后的文本；其他记录返回 `None`（按原样粘贴，保留格式）
     fn snippet_expansion(&self, clip: &Clip) -> Option<Expanded> {
+        self.render_snippet(clip, template::expand)
+    }
+
+    fn render_snippet<T>(
+        &self,
+        clip: &Clip,
+        render: impl FnOnce(&str, &template::Context) -> T,
+    ) -> Option<T> {
         if !clip.snippet || !template::has_variables(&clip.content) {
             return None;
         }
-        // {clipboard}：上一次复制的文本（不算这个片段自己）
-        let clipboard = self
-            .store
-            .search("", Filter::All, 5)
-            .ok()?
-            .into_iter()
-            .find(|c| c.uuid != clip.uuid && !matches!(c.kind, Kind::Image | Kind::File))
-            .and_then(|c| self.store.get(&c.uuid).ok().flatten())
-            .map(|c| c.content)
-            .unwrap_or_default();
-        Some(template::expand(
+        let clipboard = if clip.content.contains("{clipboard}") || clip.content.contains("{剪贴板}")
+        {
+            self.store
+                .latest_template_text(&clip.uuid)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Some(render(
             &clip.content,
             &template::Context {
                 now: win::local_time(),
@@ -1156,7 +1342,7 @@ impl Popup {
         t0: Instant,
         cursor_back: usize,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Delivery {
         if let Err(err) = written {
             self.status = Some(
                 trf!(
@@ -1166,12 +1352,12 @@ impl Popup {
                 .into(),
             );
             cx.notify();
-            return;
+            return Delivery::Failed;
         }
         // 设置为"只复制"时：关闭弹窗、把焦点还回去，由用户自己粘贴
         if !self.config.auto_paste && !self.keep_on_top {
             self.hide(true, cx);
-            return;
+            return Delivery::Copied;
         }
         // 钉住时粘到用户最近在用的窗口，弹窗留在原处
         let target = if !self.config.auto_paste {
@@ -1184,7 +1370,7 @@ impl Popup {
         let Some(target) = target else {
             self.status = Some(tr("已复制到剪贴板", "Copied to clipboard").into());
             cx.notify();
-            return;
+            return Delivery::Copied;
         };
         if !self.keep_on_top {
             self.remember_position();
@@ -1192,15 +1378,15 @@ impl Popup {
             win::hide(self.hwnd);
         }
         let report = win::restore_and_paste(target);
-        if report.focused && cursor_back > 0 {
+        if report.sent && cursor_back > 0 && win::foreground() == target {
             win::send_left(cursor_back);
         }
         log_line(format!(
             "[paste] {} {} → 「{}」· 切换焦点 {:.1}ms · 总耗时 {:.1}ms",
-            if report.focused {
+            if report.sent {
                 "✅"
             } else {
-                "❌ 无法切回目标窗口"
+                "❌ 未能向目标窗口发送粘贴按键"
             },
             what,
             report.target_title,
@@ -1208,6 +1394,23 @@ impl Popup {
             t0.elapsed().as_secs_f64() * 1000.0,
         ));
         cx.notify();
+        if report.sent {
+            Delivery::Pasted
+        } else {
+            self.show_toast(
+                Notice::new(
+                    Tone::Warning,
+                    Lucide::TriangleAlert,
+                    tr("未能自动粘贴", "Could not paste automatically"),
+                )
+                .detail(tr(
+                    "请确认目标窗口后重试",
+                    "Check the target window and try again",
+                )),
+                cx,
+            );
+            Delivery::Failed
+        }
     }
 
     // ── 粘贴队列 ──
@@ -1266,13 +1469,24 @@ impl Popup {
     /// 整个粘贴队列合并成一次粘贴（动作菜单）。文字和文件路径合并；
     /// 图片合并不进文字，留在队列里继续用队列热键粘贴
     fn paste_whole_queue(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        self.queue_requests.cancel();
         let t0 = Instant::now();
         let mut texts = Vec::new();
         let mut images = VecDeque::new();
         for uuid in &self.queue {
             // 排队之后被删掉的记录直接跳过
-            let Ok(Some(clip)) = self.store.get(uuid) else {
-                continue;
+            let clip = match self.store.get(uuid) {
+                Ok(Some(clip)) => clip,
+                Ok(None) => continue,
+                Err(err) => {
+                    return self.set_status(
+                        trf!(
+                            "合并失败，队列已保留 · {err}",
+                            "Merge failed, queue kept · {err}"
+                        ),
+                        cx,
+                    );
+                }
             };
             match clip.kind {
                 Kind::Image => images.push_back(uuid.clone()),
@@ -1284,19 +1498,23 @@ impl Popup {
             }
         }
         if texts.is_empty() {
-            self.status = Some(
+            self.queue = images;
+            self.status = Some(if self.queue.is_empty() {
+                tr("粘贴队列是空的", "The paste queue is empty").into()
+            } else {
                 tr(
                     "队列里只有图片，图片不能合并成文字；请用队列热键逐条粘贴",
                     "Only images are queued; images can't be merged, paste them one by one with the queue hotkey",
                 )
-                .into(),
-            );
+                .into()
+            });
             cx.notify();
             return;
         }
         let combined = combine::combine(&texts, layout);
         let text = combined.text.replace('\n', "\r\n");
         let html = combined.html.as_deref().map(combine::cf_html);
+        let original = self.queue_original();
         let written = tessel_clipboard::write(
             Some(self.hwnd),
             WriteContent::RichText {
@@ -1305,26 +1523,39 @@ impl Popup {
                 rtf: None,
             },
         );
-        let n = texts.len();
-        log_line(format!(
-            "[queue] 合并粘贴 {n} 条（{layout:?}）· 留下 {} 张图片",
-            images.len()
-        ));
-        if written.is_ok() {
-            self.queue = images;
-        }
+        // 切换焦点和发送按键需要时间，期间的新复制不能当成本次写入。
+        let sequence = tessel_clipboard::sequence_number();
         let what = match layout {
             Layout::Lines => "合并的队列",
             Layout::Row => "队列（表格一行）",
             Layout::Column => "队列（表格一列）",
         };
-        self.deliver(written, what, t0, 0, cx);
+        let delivery = self.deliver(written, what, t0, 0, cx);
+        if delivery == Delivery::Failed {
+            return;
+        }
+        if delivery == Delivery::Pasted
+            && let Some(original) = original
+        {
+            self.schedule_restore(PendingRestore::after_paste(original, sequence, None), cx);
+        }
+        let n = texts.len();
+        log_line(format!(
+            "[queue] 合并 {n} 条（{layout:?}）· 留下 {} 张图片",
+            images.len()
+        ));
+        self.queue = images;
+        cx.notify();
         if !self.queue.is_empty() {
             self.show_toast(
                 Notice::new(
                     Tone::Info,
                     Lucide::ListOrdered,
-                    trf!("已合并粘贴 {n} 条", "Pasted {n} items at once"),
+                    if delivery == Delivery::Pasted {
+                        trf!("已合并粘贴 {n} 条", "Pasted {n} items at once")
+                    } else {
+                        trf!("已合并复制 {n} 条", "Copied {n} items at once")
+                    },
                 )
                 .detail(trf!(
                     "{} 张图片不能合并，还留在队列里",
@@ -1338,6 +1569,7 @@ impl Popup {
 
     fn clear_queue(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
+        self.queue_requests.cancel();
         self.status = Some(tr("已清空粘贴队列", "Paste queue cleared").into());
         cx.notify();
     }
@@ -1345,25 +1577,40 @@ impl Popup {
     /// 队列热键：粘贴队列里的下一条到当前窗口。
     /// 按下热键就粘贴，不等用户松开修饰键（见 `win::send_paste_over_held_modifiers`）。
     /// 连续按的话一条一条来，中间隔一小段时间，让目标程序先读完剪贴板。
-    pub fn paste_next(&mut self, pressed: Instant, cx: &mut Context<Self>) {
-        if self.visible && !self.keep_on_top {
-            self.hide(true, cx);
-        } else if self.visible && win::foreground() == self.hwnd {
-            // 钉住的弹窗正在前台：粘到用户最近在用的窗口
-            if let Some(target) = win::last_other_foreground().or(self.prev_foreground) {
-                win::focus(target);
-            }
+    pub fn paste_next(&mut self, pressed: Instant, foreground: isize, cx: &mut Context<Self>) {
+        if foreground == 0 || win::foreground() != foreground {
+            return self.queue_failed(tr("前台窗口已切换", "The active window changed"), cx);
         }
-        if self.queue_busy {
-            self.queue_requests += 1;
+        let target = if foreground == self.hwnd {
+            // 在弹窗按下时，先把焦点还给原窗口。不能把弹窗自己当作粘贴目标。
+            let target = if self.keep_on_top {
+                win::last_other_foreground().or(self.prev_foreground)
+            } else {
+                self.prev_foreground
+            };
+            let Some(target) = target.filter(|&t| self.visible && t != 0 && t != self.hwnd) else {
+                return self.queue_failed(tr("没有粘贴目标", "No target window"), cx);
+            };
+            if self.keep_on_top {
+                win::focus(target);
+            } else {
+                self.hide(true, cx);
+            }
+            target
+        } else {
+            if self.visible && !self.keep_on_top {
+                self.hide(false, cx);
+            }
+            foreground
+        };
+        if !self.queue_requests.start_or_defer(target) {
             return;
         }
         debug_log(format!(
             "[queue] 热键 → 主线程收到 {}ms",
             pressed.elapsed().as_millis()
         ));
-        self.paste_queue_head(cx);
-        self.queue_busy = true;
+        self.paste_queue_head(target, cx);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -1371,12 +1618,10 @@ impl Popup {
                     .await;
                 let again = this
                     .update(cx, |this, cx| {
-                        if this.queue_requests == 0 {
-                            this.queue_busy = false;
+                        let Some(target) = this.queue_requests.take_next() else {
                             return false;
-                        }
-                        this.queue_requests -= 1;
-                        this.paste_queue_head(cx);
+                        };
+                        this.paste_queue_head(target, cx);
                         true
                     })
                     .unwrap_or(false);
@@ -1388,16 +1633,38 @@ impl Popup {
         .detach();
     }
 
-    fn paste_queue_head(&mut self, cx: &mut Context<Self>) {
-        while let Some(uuid) = self.queue.pop_front() {
-            // 排队之后被删掉的记录直接跳过
-            let Ok(Some(clip)) = self.store.get(&uuid) else {
-                continue;
-            };
-            // 粘贴前剪贴板里是哪一条：连续粘贴时，剪贴板还是上一次写入的，就沿用最早记下的那条
-            let original = match self.restore.take() {
-                Some(r) if tessel_clipboard::sequence_number() == r.written => Some(r.original),
-                _ => self.clipboard_record(),
+    fn queue_failed(&mut self, err: impl std::fmt::Display, cx: &mut Context<Self>) {
+        // 连按时也停在失败的这一条，避免后面的内容填错位置。
+        self.queue_requests.cancel();
+        log_line(format!("[queue] 粘贴失败：{err}"));
+        self.show_toast(
+            Notice::new(
+                Tone::Warning,
+                Lucide::ListOrdered,
+                tr("粘贴失败，队列已保留", "Paste failed, queue kept"),
+            )
+            .detail(trf!(
+                "再按队列热键重试 · {err}",
+                "Retry with the queue hotkey · {err}"
+            )),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn paste_queue_head(&mut self, target: isize, cx: &mut Context<Self>) {
+        // 连按的下一条可能已等了几百毫秒，切换窗口后不动剪贴板和队首。
+        if win::foreground() != target {
+            return self.queue_failed(tr("前台窗口已切换", "The active window changed"), cx);
+        }
+        while let Some(uuid) = self.queue.front() {
+            let clip = match self.store.get(uuid) {
+                Ok(Some(clip)) => clip,
+                Ok(None) => {
+                    self.queue.pop_front();
+                    continue;
+                }
+                Err(err) => return self.queue_failed(err, cx),
             };
             // 文件：排队之后被删除、移走的不再粘贴（粘出去的会是一个打不开的引用）
             let (present, missing): (Vec<&str>, Vec<&str>) = if clip.kind == Kind::File {
@@ -1406,11 +1673,7 @@ impl Popup {
                 Default::default()
             };
             if clip.kind == Kind::File && present.is_empty() {
-                self.restore = original.map(|original| PendingRestore {
-                    original,
-                    written: tessel_clipboard::sequence_number(),
-                    last: String::new(),
-                });
+                self.queue.pop_front();
                 self.show_toast(
                     Notice::new(
                         Tone::Warning,
@@ -1425,6 +1688,8 @@ impl Popup {
                 return;
             }
             let expansion = self.snippet_expansion(&clip);
+            // 跳过失效文件或写入失败时，不打断上一次粘贴的恢复定时器。
+            let original = self.queue_original();
             let t_write = Instant::now();
             let written = match &expansion {
                 Some(e) => self.write_text(&e.text),
@@ -1436,12 +1701,14 @@ impl Popup {
             if written.is_ok()
                 && let Some(original) = original
             {
-                self.restore = Some(PendingRestore {
+                let unmodified =
+                    (expansion.is_none() && missing.is_empty()).then_some(clip.uuid.as_str());
+                let pending = PendingRestore::after_paste(
                     original,
-                    written: tessel_clipboard::sequence_number(),
-                    last: clip.uuid.clone(),
-                });
-                self.schedule_restore(cx);
+                    tessel_clipboard::sequence_number(),
+                    unmodified,
+                );
+                self.schedule_restore(pending, cx);
             }
             debug_log(format!(
                 "[queue] 写剪贴板 {}ms",
@@ -1449,13 +1716,23 @@ impl Popup {
             ));
             let notice = match written {
                 Ok(()) => {
-                    win::send_paste_over_held_modifiers(
+                    if !win::send_paste_over_held_modifiers(
+                        target,
                         expansion.as_ref().map_or(0, |e| e.cursor_back),
-                    );
+                    ) {
+                        return self.queue_failed(
+                            tr(
+                                "未能向目标窗口发送粘贴按键",
+                                "Could not send paste to the target window",
+                            ),
+                            cx,
+                        );
+                    }
+                    self.queue.pop_front();
                     log_line(format!(
                         "[queue] 粘贴{} → 「{}」· 还剩 {} 条",
                         clip.kind.label(),
-                        win::window_title(win::foreground()),
+                        win::window_title(target),
                         self.queue.len()
                     ));
                     let left = self.queue.len();
@@ -1475,20 +1752,14 @@ impl Popup {
                     })
                     .detail(toast::summary(&clip))
                 }
-                Err(err) => Notice::new(
-                    Tone::Warning,
-                    Lucide::ListOrdered,
-                    tr("粘贴失败", "Paste failed"),
-                )
-                .detail(trf!(
-                    "写入剪贴板失败：{err}",
-                    "Could not write to the clipboard: {err}"
-                )),
+                Err(err) => return self.queue_failed(err, cx),
             };
             self.show_toast(notice, cx);
             cx.notify();
             return;
         }
+        self.queue_requests.cancel();
+        cx.notify();
         self.show_toast(
             Notice::new(
                 Tone::Warning,
@@ -1524,6 +1795,15 @@ impl Popup {
         self.menu = None;
         self.selected = pos;
         self.editing = Some(clip.uuid.clone());
+        self.status = None;
+        if clip.snippet {
+            self.begin_snippet(
+                &clip.uuid,
+                clip.note.as_deref().unwrap_or_default(),
+                window,
+                cx,
+            );
+        }
         self.editor.update(cx, |state, cx| {
             state.set_value(clip.content.replace("\r\n", "\n"), window, cx);
             state.focus(window, cx);
@@ -1533,6 +1813,7 @@ impl Popup {
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
+        self.snippet_draft = None;
         self.search.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
@@ -1582,12 +1863,12 @@ impl Popup {
                 }
             }
         }
+        if !self.save_snippet_details(&uuid, false, cx) {
+            return;
+        }
         self.editing = None;
         self.refresh(cx);
-        if let Some(pos) = self.items.iter().position(|c| c.uuid == uuid) {
-            self.selected = pos;
-            self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
-        }
+        self.select_uuid(&uuid);
         self.search.update(cx, |state, cx| state.focus(window, cx));
         if then_paste && let Ok(Some(clip)) = self.store.get(&uuid) {
             self.paste_clip(&clip, false, cx);
@@ -1600,6 +1881,8 @@ impl Popup {
     fn start_new_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editing = Some(NEW_SNIPPET.to_string());
+        self.status = None;
+        self.begin_snippet(NEW_SNIPPET, "", window, cx);
         self.editor.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
@@ -1623,19 +1906,31 @@ impl Popup {
                 return;
             }
         };
+        if !self.save_snippet_details(&uuid, true, cx) {
+            return;
+        }
+        self.editing = None;
+        self.refresh(cx);
+        if !self.select_uuid(&uuid) {
+            // 当前搜索或分类排除了新片段，切到片段列表，确保 F2 编辑的是刚保存的内容。
+            self.search
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.query.clear();
+            self.highlight.clear();
+            let snippets = Filter::ALL
+                .iter()
+                .position(|f| *f == Filter::Snippets)
+                .unwrap();
+            self.select_filter(snippets, cx);
+            self.select_uuid(&uuid);
+        }
         self.status = Some(
             tr(
-                "已新建片段 · 按 F2 可以给它起个名字",
-                "Snippet created · press F2 to name it",
+                "已保存片段 · 输入 / 加名称快速查找",
+                "Snippet saved · type / and its name to find it",
             )
             .into(),
         );
-        self.editing = None;
-        self.refresh(cx);
-        if let Some(pos) = self.items.iter().position(|c| c.uuid == uuid) {
-            self.selected = pos;
-            self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
-        }
         self.search.update(cx, |state, cx| state.focus(window, cx));
         if then_paste && let Ok(Some(clip)) = self.store.get(&uuid) {
             self.paste_clip(&clip, false, cx);
@@ -1649,8 +1944,8 @@ impl Popup {
         let snippet = !clip.snippet;
         self.status = Some(match self.store.set_snippet(&clip.uuid, snippet) {
             Ok(()) if snippet => tr(
-                "已存为片段 · 粘贴时会替换 {date} {cursor} 等变量",
-                "Saved as a snippet · {date}, {cursor} and other variables are filled in when pasting",
+                "已存为片段 · Ctrl+E 插入变量、设置名称和快捷键",
+                "Snippet saved · Ctrl+E to add variables, a name or a shortcut",
             )
             .into(),
             Ok(()) => tr("已取消片段", "No longer a snippet").into(),
@@ -1708,9 +2003,7 @@ impl Popup {
         );
         self.close_note(window, cx);
         self.refresh(cx);
-        if let Some(pos) = self.items.iter().position(|c| c.uuid == uuid) {
-            self.selected = pos;
-        }
+        self.select_uuid(&uuid);
     }
 
     fn on_edit_note(&mut self, _: &EditNote, window: &mut Window, cx: &mut Context<Self>) {
@@ -1782,12 +2075,14 @@ impl Popup {
     }
 
     fn on_cancel_edit(&mut self, _: &CancelEdit, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_edit(window, cx);
+        if !self.close_variables(cx) {
+            self.cancel_edit(window, cx);
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.items.len();
-        if len == 0 {
+        if len == 0 || self.busy() || self.menu.is_some() {
             return;
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
@@ -1796,11 +2091,48 @@ impl Popup {
         cx.notify();
     }
 
+    fn move_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.items.is_empty() || self.busy() || self.menu.is_some() {
+            return;
+        }
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        self.selected = page_target(self.selected, self.items.len(), height, down);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy() && self.menu.is_none() {
+            self.search.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        }
+    }
+
+    fn active_filter_ix(&self) -> usize {
+        if snippets::phrase(&self.query).is_some() {
+            Filter::ALL
+                .iter()
+                .position(|f| *f == Filter::Snippets)
+                .unwrap()
+        } else {
+            self.filter_ix
+        }
+    }
+
+    fn change_filter(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(name) = snippets::phrase(&self.query) {
+            self.query = name.to_owned();
+            self.search
+                .update(cx, |s, cx| s.set_value(self.query.clone(), window, cx));
+        }
+        self.select_filter(ix, cx);
+    }
     fn select_filter(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.filter_ix = ix % Filter::ALL.len();
-        self.selected = 0;
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        self.refresh(cx);
+        self.restart_search(cx);
     }
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
@@ -1811,6 +2143,9 @@ impl Popup {
     /// Ctrl+1–9 快速粘贴。数字键没有被其他组件绑定，用捕获阶段的按键监听即可。
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if key != "escape" {
+            self.close_variables(cx);
+        }
         let mods = &event.keystroke.modifiers;
         debug_log(format!("[event] key_down {key:?} {mods:?}"));
         // 显示二维码时按任意键关闭（Esc 交给 Dismiss 处理，免得连弹窗一起关掉）
@@ -1823,6 +2158,7 @@ impl Popup {
         if self.menu.is_none()
             && !self.busy()
             && mods.control
+            && !mods.alt
             && key.len() == 1
             && (b'1'..=b'9').contains(&key.as_bytes()[0])
         {
@@ -1839,18 +2175,18 @@ impl Popup {
         self.move_selection(1, cx);
     }
 
-    fn on_next_filter(&mut self, _: &NextFilter, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_next_filter(&mut self, _: &NextFilter, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
-        self.select_filter(self.filter_ix + 1, cx);
+        self.change_filter(self.active_filter_ix() + 1, window, cx);
     }
 
-    fn on_prev_filter(&mut self, _: &PrevFilter, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_prev_filter(&mut self, _: &PrevFilter, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
-        self.select_filter(self.filter_ix + Filter::ALL.len() - 1, cx);
+        self.change_filter(self.active_filter_ix() + Filter::ALL.len() - 1, window, cx);
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
@@ -2194,7 +2530,6 @@ impl Popup {
             MenuAction::Edit => self.start_edit(pos, window, cx),
             MenuAction::EditNote => self.start_note(pos, window, cx),
             MenuAction::ToggleSnippet => self.toggle_snippet(pos, cx),
-            MenuAction::NewSnippet => self.start_new_snippet(window, cx),
             MenuAction::ToggleQueue => self.toggle_queue(pos, cx),
             MenuAction::ClearQueue => self.clear_queue(cx),
             MenuAction::PasteQueue(layout) => self.paste_whole_queue(layout, cx),
@@ -2330,6 +2665,9 @@ fn hint(keys: &[&'static str], label: &'static str, p: &Palette) -> Div {
 
 /// 查找所有匹配位置（ASCII 不区分大小写，CJK 原样匹配，字节偏移保持不变）
 fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
     let hay = text.to_ascii_lowercase();
     let mut ranges = Vec::new();
     for term in query.split_whitespace() {
@@ -2345,8 +2683,10 @@ fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
         }
     }
     // 拼音：hyjy → 会议纪要
-    for term in query.split_whitespace() {
-        ranges.extend(tessel_core::pinyin_index::match_ranges(text, term));
+    if !text.is_ascii() {
+        for term in query.split_whitespace() {
+            ranges.extend(tessel_core::pinyin_index::match_ranges(text, term));
+        }
     }
     ranges.sort_by_key(|r| r.start);
     // 合并重叠区间，StyledText 要求高亮区间有序且不重叠
@@ -2358,6 +2698,29 @@ fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
         }
     }
     merged
+}
+
+// 标题开头放不下的匹配，在第二行展示命中位置附近的正文或 OCR 文字。
+fn match_excerpt(title: &str, body: &str, query: &str) -> Option<String> {
+    let (text, hit) = query.split_whitespace().find_map(|term| {
+        if let Some(r) = match_ranges(title, term).first() {
+            return (title[..r.start].chars().count() >= 12).then_some((title, r.start));
+        }
+        match_ranges(body, term).first().map(|r| (body, r.start))
+    })?;
+    let start = text[..hit]
+        .char_indices()
+        .rev()
+        .take(6)
+        .take_while(|(_, c)| !matches!(c, '\r' | '\n'))
+        .last()
+        .map_or(hit, |(i, _)| i);
+    let line = text[start..].split(['\r', '\n']).next()?.trim();
+    let mut excerpt: String = line.chars().take(120).collect();
+    if start > 0 {
+        excerpt.insert(0, '…');
+    }
+    Some(excerpt)
 }
 
 fn highlighted(text: String, query: &str, p: &Palette) -> StyledText {
@@ -2452,8 +2815,13 @@ impl Popup {
                     .child(
                         div()
                             .flex_1()
-                            .key_context(SEARCH_CONTEXT)
-                            .child(Input::new(&self.search).appearance(false)),
+                            // 编辑期间点进搜索框，底栏的保存和放弃快捷键仍作用于草稿。
+                            .key_context(if self.editing.is_some() {
+                                EDITOR_CONTEXT
+                            } else {
+                                SEARCH_CONTEXT
+                            })
+                            .child(Input::new(&self.search).appearance(false).cleanable(true)),
                     )
                     .child(
                         div()
@@ -2589,7 +2957,7 @@ impl Popup {
             .gap_1()
             .window_control_area(WindowControlArea::Drag)
             .children(Filter::ALL.iter().enumerate().map(|(i, filter)| {
-                let active = i == self.filter_ix;
+                let active = i == self.active_filter_ix();
                 let count = self.counts.get(*filter);
                 h_flex()
                     .id(("filter", i))
@@ -2610,7 +2978,7 @@ impl Popup {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.select_filter(i, cx)),
+                        cx.listener(move |this, _, w, cx| this.change_filter(i, w, cx)),
                     )
                     .child(filter.label())
                     .when(i != 0, |d| {
@@ -2648,6 +3016,11 @@ impl Popup {
                     relative_time(clip.last_used_at, self.now)
                 ),
             ),
+        };
+        let body = clip.ocr.as_deref().unwrap_or(&clip.content);
+        let meta = match match_excerpt(&title, body, &self.highlight) {
+            Some(excerpt) => highlighted(excerpt, &self.highlight, &p),
+            None => StyledText::new(meta),
         };
         let has_note = clip.note.is_some();
         let is_snippet = clip.snippet;
@@ -2840,13 +3213,46 @@ impl Popup {
             )
     }
 
-    fn render_empty(&self, p: &Palette) -> impl IntoElement {
-        let (title, subtitle) = if self.filter() == Filter::Snippets && self.query.is_empty() {
+    fn viewing_snippets(&self) -> bool {
+        Filter::ALL[self.active_filter_ix()] == Filter::Snippets
+    }
+
+    fn new_snippet_button(&self, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = *p;
+        h_flex()
+            .id("new-snippet")
+            .flex_none()
+            .rounded(design::RADIUS_MD)
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .bg(p.accent_soft)
+            .text_color(p.accent_text)
+            .text_sm()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.selected))
+            .child(Icon::new(Lucide::SquarePlus).small())
+            .child(tr("新建片段", "New snippet"))
+            .when(!self.items.is_empty(), |d| d.child(div().flex_1()))
+            .child(kbd("Ctrl+N", &p))
+            .on_click(cx.listener(|this, _, w, cx| this.on_new_snippet(&NewSnippet, w, cx)))
+    }
+
+    fn render_empty(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, subtitle) = if snippets::phrase(&self.query).is_some() {
+            (
+                tr("没有匹配的片段", "No matching snippets"),
+                tr(
+                    "按 Ctrl+N 从翻译、润色或工作日志模板开始",
+                    "Press Ctrl+N to start with a template",
+                ),
+            )
+        } else if self.filter() == Filter::Snippets && self.query.is_empty() {
             (
                 tr("还没有片段", "No snippets yet"),
                 tr(
-                    "按 Ctrl+N 新建，或在 Ctrl+K 菜单里把一条记录存为片段",
-                    "Press Ctrl+N to create one, or save an item as a snippet from the Ctrl+K menu",
+                    "按 Ctrl+N 试用翻译、润色、工作日志等模板，或在 Ctrl+K 菜单中存为片段",
+                    "Try templates with Ctrl+N, or save an item as a snippet with Ctrl+K",
                 ),
             )
         } else if self.counts.total == 0 {
@@ -2861,8 +3267,8 @@ impl Popup {
             (
                 tr("没有找到匹配的内容", "No matches"),
                 tr(
-                    "换个关键词、按 Tab 切换分类，或用 app:  type:  is:  -词 过滤",
-                    "Try other words, press Tab to switch category, or filter with app:  type:  is:  -word",
+                    "换个关键词，或按 Tab 切换分类",
+                    "Try a different keyword or press Tab to switch categories",
                 ),
             )
         };
@@ -2875,6 +3281,41 @@ impl Popup {
             .child(Icon::new(IconName::Inbox).large())
             .child(div().text_sm().child(title))
             .child(div().text_xs().child(subtitle))
+            .when(self.viewing_snippets(), |d| {
+                d.child(self.new_snippet_button(p, cx))
+            })
+            .when(
+                self.filter() != Filter::All
+                    && self.counts.total > 0
+                    && snippets::phrase(&self.query).is_none(),
+                |d| {
+                    let p = *p;
+                    d.child(
+                        h_flex()
+                            .id("search-all")
+                            .mt_2()
+                            .gap_1p5()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(design::RADIUS_MD)
+                            .bg(p.accent_soft)
+                            .text_color(p.accent_text)
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.hover))
+                            .child(Icon::new(IconName::Search).xsmall())
+                            .child(if self.query.is_empty() {
+                                tr("查看全部记录", "Show all items")
+                            } else {
+                                tr("在全部分类中搜索", "Search all categories")
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_filter(0, cx);
+                                this.search.update(cx, |s, cx| s.focus(window, cx));
+                            })),
+                    )
+                },
+            )
     }
 
     fn render_preview(&self, clip: &Clip, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3164,6 +3605,18 @@ impl Popup {
                     .when(clip.snippet, |d| {
                         d.child(
                             h_flex()
+                                .id("edit-snippet")
+                                .cursor_pointer()
+                                .tooltip(|w, cx| {
+                                    Tooltip::new(tr(
+                                        "编辑片段、变量和快捷键 · Ctrl+E",
+                                        "Edit snippet, variables and shortcut · Ctrl+E",
+                                    ))
+                                    .build(w, cx)
+                                })
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.on_start_edit(&StartEdit, w, cx)
+                                }))
                                 .flex_none()
                                 .gap_1()
                                 .px_1p5()
@@ -3173,7 +3626,10 @@ impl Popup {
                                 .text_xs()
                                 .text_color(p.accent_text)
                                 .child(Icon::new(Lucide::Scissors).xsmall())
-                                .child(tr("片段", "Snippet")),
+                                .child(self.slot_for(&clip.uuid).map_or_else(
+                                    || tr("片段", "Snippet").to_owned(),
+                                    |i| format!("Ctrl+Alt+{}", i + 1),
+                                )),
                         )
                     })
                     .when(clip.has_rich, |d| {
@@ -3220,33 +3676,39 @@ impl Popup {
                         .child(div().flex_none().child(kbd("F2", p))),
                 )
             })
-            .when_some(self.snippet_expansion(clip), |d, e| {
-                d.child(
-                    v_flex()
-                        .gap_1()
-                        .px_3()
-                        .py_2()
-                        .rounded(design::RADIUS_MD)
-                        .border_1()
-                        .border_color(p.divider)
-                        .bg(p.code_bg)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_faint)
-                                .child(tr("粘贴出来是：", "Pastes as:")),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(p.text)
-                                .child(preview_text(&e.text)),
-                        ),
-                )
-            })
+            .when_some(
+                self.render_snippet(clip, |text, ctx| {
+                    template::preview(text, ctx, PREVIEW_CHARS)
+                }),
+                |d, e| {
+                    d.child(
+                        v_flex()
+                            .gap_1()
+                            .px_3()
+                            .py_2()
+                            .rounded(design::RADIUS_MD)
+                            .border_1()
+                            .border_color(p.divider)
+                            .bg(p.code_bg)
+                            .child(div().text_xs().text_color(p.text_faint).child(tr(
+                                "粘贴预览 · ▏表示光标位置",
+                                "Preview · ▏ marks the cursor",
+                            )))
+                            .child(
+                                div()
+                                    .id(("snippet-output", seq))
+                                    .max_h(px(112.))
+                                    .overflow_y_scroll()
+                                    .text_sm()
+                                    .text_color(p.text)
+                                    .child(e),
+                            ),
+                    )
+                },
+            )
             .child(
                 div()
-                    .id("preview-body")
+                    .id(("preview-body", seq))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -3429,14 +3891,15 @@ impl Popup {
             )
     }
 
-    fn render_editor(&self, p: &Palette) -> impl IntoElement {
+    fn render_editor(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(draft) = &self.snippet_draft {
+            return self.render_snippet_editor(draft, p, cx).into_any_element();
+        }
         let target = self
             .preview
             .as_ref()
             .filter(|c| Some(&c.uuid) == self.editing.as_ref());
         let rich = target.is_some_and(|c| c.has_rich);
-        let new_snippet = self.editing.as_deref() == Some(NEW_SNIPPET);
-        let is_snippet = new_snippet || target.is_some_and(|c| c.snippet);
         v_flex()
             .flex_1()
             .min_w_0()
@@ -3463,11 +3926,7 @@ impl Popup {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child(if new_snippet {
-                                tr("新建片段", "New snippet")
-                            } else {
-                                tr("编辑", "Edit")
-                            }),
+                            .child(tr("编辑", "Edit")),
                     )
                     .when_some(target, |d, clip| {
                         d.child(
@@ -3499,31 +3958,12 @@ impl Popup {
                             .h(relative(1.)),
                     ),
             )
-            .when(is_snippet, |d| {
-                d.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(tr("可用变量：", "Variables: "))
-                        .children(
-                            ["{date}", "{time}", "{weekday}", "{clipboard}", "{cursor}"]
-                                .into_iter()
-                                .map(|v| kbd(v, p)),
-                        ),
-                )
-            })
-            .child(div().text_xs().text_color(p.text_faint).child(if new_snippet {
-                tr(
-                    "保存后出现在「片段」分类里，永远不会被自动清理。",
-                    "Saved snippets appear under Snippets and are never cleaned up automatically.",
-                )
-            } else if rich {
+            .child(div().text_xs().text_color(p.text_faint).child(if rich {
                 tr("保存后替换这条记录。原来带的格式（字体、颜色等）会去掉，只保留文字。", "Saving replaces this item. Its formatting (fonts, colors…) is dropped; only the text is kept.")
             } else {
                 tr("保存后替换这条记录，位置和收藏状态不变。", "Saving replaces this item; its position and pin stay the same.")
             }))
+            .into_any_element()
     }
 
     /// 可以点的快捷键提示
@@ -3554,6 +3994,10 @@ impl Popup {
     }
 
     fn render_footer(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let queued = self
+            .items
+            .get(self.selected)
+            .is_some_and(|clip| self.queue.contains(&clip.uuid));
         h_flex()
             .h(px(38.))
             .flex_none()
@@ -3588,6 +4032,15 @@ impl Popup {
                         p,
                         cx,
                         |this, w, cx| this.cancel_edit(w, cx),
+                    ))
+                } else if self.items.is_empty() {
+                    d.child(self.action_hint(
+                        "f-search",
+                        &["Ctrl", "F"],
+                        tr("搜索", "Search"),
+                        p,
+                        cx,
+                        |this, w, cx| this.on_focus_search(&FocusSearch, w, cx),
                     ))
                 } else {
                     d.child(self.action_hint(
@@ -3625,7 +4078,11 @@ impl Popup {
                     .child(self.action_hint(
                         "f-queue",
                         &["Ctrl", "Q"],
-                        tr("加入队列", "Queue"),
+                        if queued {
+                            tr("移出队列", "Unqueue")
+                        } else {
+                            tr("加入队列", "Queue")
+                        },
                         p,
                         cx,
                         |this, _, cx| {
@@ -3640,9 +4097,9 @@ impl Popup {
                         tr("分类", "Category"),
                         p,
                         cx,
-                        |this, _, cx| {
+                        |this, w, cx| {
                             if !this.busy() {
-                                this.select_filter(this.filter_ix + 1, cx)
+                                this.change_filter(this.active_filter_ix() + 1, w, cx)
                             }
                         },
                     ))
@@ -3707,7 +4164,7 @@ impl Render for Popup {
             self.preview = self.full_clip(self.selected);
         }
         let preview = if self.editing.is_some() {
-            Some(self.render_editor(&p).into_any_element())
+            Some(self.render_editor(&p, cx))
         } else {
             self.preview
                 .as_ref()
@@ -3744,22 +4201,30 @@ impl Render for Popup {
                     .collect::<Vec<_>>()
             }),
         )
-        .w(design::LIST_WIDTH)
-        .h_full()
-        .flex_none()
+        .flex_1()
+        .min_h_0()
         .py_2()
         .track_scroll(&self.scroll);
+        // 新建与选中项无关，固定在片段列表之上，不参与虚拟滚动和键盘选中。
+        let list = v_flex()
+            .w(design::LIST_WIDTH)
+            .flex_none()
+            .when(!empty && self.viewing_snippets() && !self.busy(), |d| {
+                d.child(div().px_2().pt_2().child(self.new_snippet_button(&p, cx)))
+            })
+            .child(list);
 
         let content = h_flex()
             .flex_1()
             .min_h_0()
             .items_stretch()
-            .when(empty, |d| d.child(self.render_empty(&p)))
-            .when(!empty, |d| {
-                d.child(list)
-                    .child(div().w(px(1.)).bg(p.divider))
-                    .children(preview)
-            });
+            .when(empty && self.editing.is_none(), |d| {
+                d.child(self.render_empty(&p, cx))
+            })
+            .when(!empty && self.snippet_draft.is_none(), |d| {
+                d.child(list).child(div().w(px(1.)).bg(p.divider))
+            })
+            .children(preview);
 
         v_flex()
             .size_full()
@@ -3770,6 +4235,9 @@ impl Render for Popup {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::on_select_prev))
             .on_action(cx.listener(Self::on_select_next))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_page(false, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_page(true, cx)))
+            .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_next_filter))
             .on_action(cx.listener(Self::on_prev_filter))
             .on_action(cx.listener(Self::on_dismiss))
@@ -3807,7 +4275,9 @@ impl Render for Popup {
                         linear_color_stop(transparent_black(), 1.),
                     ))
                     .child(self.render_header(&p, cx))
-                    .child(self.render_filters(&p, cx)),
+                    .when(self.snippet_draft.is_none(), |d| {
+                        d.child(self.render_filters(&p, cx))
+                    }),
             )
             .child(div().h(px(1.)).bg(p.divider))
             .child(content)
@@ -3852,5 +4322,113 @@ impl Render for Popup {
                         .top(px((1.0 - delta) * design::SHOW_OFFSET))
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PendingRestore, QueueRequests, VecDeque, design, enqueue_copy, match_excerpt, page_target,
+    };
+
+    #[test]
+    fn search_excerpt_shows_the_hit_missing_from_the_title() {
+        let text = "会议记录\r\n  报销单 INV-0042\r\n下一行";
+        assert_eq!(match_excerpt("会议记录", text, "会议"), None);
+        assert_eq!(match_excerpt("会议记录", text, ""), None);
+        assert_eq!(
+            match_excerpt("会议记录", text, "会议 inv").as_deref(),
+            Some("…报销单 INV-0042")
+        );
+        assert_eq!(
+            match_excerpt("图片", "识别文字\n会议纪要", "hyjy").as_deref(),
+            Some("…会议纪要")
+        );
+        let title = "这是一个相当长的中文标题 📎 发票";
+        assert_eq!(
+            match_excerpt(title, "", "发票").as_deref(),
+            Some("…文标题 📎 发票")
+        );
+    }
+
+    #[test]
+    fn paging_uses_whole_visible_rows_and_stops_at_the_ends() {
+        let row = design::ROW_HEIGHT;
+        assert_eq!(page_target(2, 20, row * 5.8, true), 7);
+        assert_eq!(page_target(7, 20, row * 5.8, false), 2);
+        assert_eq!(page_target(18, 20, row * 8., true), 19);
+        assert_eq!(page_target(1, 20, row * 8., false), 0);
+        assert_eq!(page_target(0, 3, row * 0., true), 1);
+        assert_eq!(page_target(0, 0, row * 8., true), 0);
+    }
+
+    #[test]
+    fn only_consecutive_copies_are_deduplicated() {
+        let mut queue = VecDeque::new();
+        let mut last = None;
+        for id in ["A", "A", "B"] {
+            enqueue_copy(&mut queue, &mut last, id.into());
+        }
+        assert_eq!(queue, ["A", "B"]);
+        queue.pop_back(); // 对 B 点“不排队”
+        enqueue_copy(&mut queue, &mut last, "A".into());
+        assert_eq!(queue, ["A", "A"]);
+        queue.clear();
+        for id in ["A", "B", "A"] {
+            enqueue_copy(&mut queue, &mut last, id.into());
+        }
+        assert_eq!(queue, ["A", "B", "A"]);
+    }
+
+    #[test]
+    fn queued_presses_stay_with_their_target() {
+        let mut requests = QueueRequests::default();
+        assert!(requests.start_or_defer(10));
+        assert!(!requests.start_or_defer(10));
+        assert!(!requests.start_or_defer(10));
+        assert_eq!(requests.take_next(), Some(10));
+        // 新窗口主动按了一次，只能执行这一次，不能继承旧窗口剩下的一次。
+        assert!(!requests.start_or_defer(20));
+        assert_eq!(requests.take_next(), Some(20));
+        assert_eq!(requests.take_next(), None);
+        assert!(requests.start_or_defer(20));
+    }
+
+    #[test]
+    fn cancelling_pending_presses_keeps_one_timer() {
+        let mut requests = QueueRequests::default();
+        assert!(requests.start_or_defer(10));
+        assert!(!requests.start_or_defer(10));
+        requests.cancel();
+        assert!(!requests.start_or_defer(20));
+        assert_eq!(requests.take_next(), Some(20));
+        assert_eq!(requests.take_next(), None);
+    }
+
+    #[test]
+    fn merged_paste_restores_the_first_copy_unless_replaced() {
+        let merged = PendingRestore::after_paste("A".into(), 42, None);
+        assert!(merged.changed);
+        let original = |recorded: Option<&(u32, String)>, seq| {
+            PendingRestore::original_for(Some(&merged), recorded, seq)
+        };
+        // 采集到了合并结果，也要恢复最初的 A。
+        let combined = (42, "B + C".into());
+        assert_eq!(original(Some(&combined), 42).as_deref(), Some("A"));
+        assert_eq!(original(None, 42).as_deref(), Some("A"));
+        // 用户又复制了别的。新的记录已采集时以它为准，未采集时不恢复。
+        assert_eq!(original(Some(&(43, "D".into())), 43).as_deref(), Some("D"));
+        assert_eq!(original(Some(&combined), 43), None);
+        assert_eq!(original(None, 43), None);
+    }
+
+    #[test]
+    fn expanding_the_original_snippet_still_requires_restore() {
+        let paste = |id, expanded: bool| {
+            PendingRestore::after_paste("A".into(), 42, (!expanded).then_some(id))
+        };
+        assert!(paste("A", true).changed);
+        assert!(!paste("A", false).changed);
+        assert!(paste("B", false).changed);
     }
 }
